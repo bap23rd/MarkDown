@@ -6,6 +6,7 @@ use std::ops::Range;
 
 use markdown_core::parse::{self, Container, Marker, Row, RowKind};
 use markdown_core::tree::{Splice, Tree};
+use markdown_core::view;
 use markdown_core::{Author, Document, Edit};
 use parley::{Affinity, Cursor};
 
@@ -32,6 +33,14 @@ pub enum Move {
     PageDown,
     DocStart,
     DocEnd,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Heading {
+    pub level: u8,
+    pub text: String,
+    /// Where it starts in the source.
+    pub at: usize,
 }
 
 struct Slot {
@@ -400,8 +409,10 @@ impl Editor {
         let text_box = &self.slots[i].layout.as_ref().unwrap().boxes[b];
         let place = cursor.geometry(&text_box.layout, 1.0);
         let (y0, y1) = (place.y0 as f32, place.y1 as f32);
-        // An empty layout has no line to measure.
-        let height = if y1 > y0 { y1 - y0 } else { line };
+        // An empty layout has no line to measure. Beside a picture the line is
+        // as tall as the picture, with the text along its lower edge.
+        let height = if y1 <= y0 || y1 - y0 > line * 1.8 { line } else { y1 - y0 };
+        let y0 = (y1 - height).max(y0);
         Rect {
             x: left + text_box.x + place.x0 as f32,
             y: self.tops[i] + text_box.y + y0,
@@ -457,6 +468,39 @@ impl Editor {
         None
     }
 
+    // ---- Outline -----------------------------------------------------------
+
+    pub fn headings(&self) -> Vec<Heading> {
+        let text = self.doc.text();
+        let parsed;
+        let rows = if self.engine.source_mode {
+            parsed = parse::parse(text);
+            &parsed
+        } else {
+            &self.tree.rows
+        };
+        let heading = |row: &Row| {
+            let RowKind::Heading(level) = row.kind else { return None };
+            let shown = view::show(text, &row.content[0], None).text;
+            // Pictures are a placeholder character.
+            let shown = shown.replace(['\u{FFFC}', '\n'], " ").trim().to_owned();
+            Some(Heading { level, text: shown, at: row.range.start })
+        };
+        rows.iter().filter_map(heading).filter(|h| !h.text.is_empty()).collect()
+    }
+
+    /// Put the cursor in the row at `position` and the row at the top.
+    pub fn jump(&mut self, position: usize) {
+        self.doc.seal();
+        let start = self.first_position(self.row_of(position)).max(position);
+        self.select(start, start);
+        // Rows on the way are measured as they come into view, which moves it.
+        for _ in 0..3 {
+            self.scroll = self.cursor_rect().y - 20.0 * self.engine.scale;
+            self.visible();
+        }
+    }
+
     // ---- Mouse -------------------------------------------------------------
 
     /// Click or drag at a point on screen.
@@ -472,6 +516,13 @@ impl Editor {
         }
         let head = self.position_at(x, y);
         self.select(if extend { self.anchor } else { head }, head);
+    }
+
+    /// Put the cursor at a point on screen, whatever is there.
+    pub fn place(&mut self, x: f32, y: f32) {
+        self.doc.seal();
+        let head = self.position_at(x, y + self.scroll);
+        self.select(head, head);
     }
 
     pub fn select_word_at(&mut self, x: f32, y: f32) {
@@ -679,6 +730,27 @@ impl Editor {
         let at = self.nearest_stop(at);
         self.select(at, at);
         self.reveal_cursor();
+    }
+
+    /// Apply edits made elsewhere in the text, given last first, as one undo
+    /// step. The selection stays on the same text.
+    pub fn amend(&mut self, edits: Vec<Edit>) {
+        let moved = |p: usize| edits.iter().fold(p, |p, e| e.map(p, false));
+        let (anchor, head) = (moved(self.anchor), moved(self.head));
+        self.doc.seal();
+        self.doc.apply_all(Author::LOCAL, edits);
+        self.doc.seal();
+        self.reparse();
+        self.select(anchor, head);
+    }
+
+    /// Add a picture's Markdown, apart from any word before it.
+    pub fn insert_picture(&mut self, markdown: &str) {
+        self.doc.seal();
+        let before = self.text()[..self.selection().start].chars().next_back();
+        let space = if before.is_some_and(|c| !c.is_whitespace()) { " " } else { "" };
+        self.insert(&format!("{space}{markdown}"));
+        self.doc.seal();
     }
 
     pub fn insert(&mut self, text: &str) {

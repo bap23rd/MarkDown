@@ -11,6 +11,8 @@ const RECENT: usize = 8;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
     pub dark: bool,
+    /// Show the outline beside the page.
+    pub outline: bool,
     /// Most recent first.
     pub recent: Vec<PathBuf>,
     /// `None` keeps settings in memory only.
@@ -33,6 +35,7 @@ impl Settings {
         for line in text.iter().flat_map(|t| t.lines()) {
             match line.split_once('=') {
                 Some(("dark", value)) => settings.dark = value == "yes",
+                Some(("outline", value)) => settings.outline = value == "yes",
                 Some(("recent", path)) if settings.recent.len() < RECENT => {
                     settings.recent.push(path.into());
                 }
@@ -42,9 +45,16 @@ impl Settings {
         settings
     }
 
+    /// Where pictures wait until their document has a file of its own.
+    pub fn holding_folder(&self) -> PathBuf {
+        let folder = self.file.as_ref().and_then(|f| f.parent());
+        folder.map_or(std::env::temp_dir().join("MarkDown"), Path::to_owned).join("Pasted images")
+    }
+
     pub fn save(&self) {
         let Some(file) = &self.file else { return };
-        let mut text = format!("dark={}\n", if self.dark { "yes" } else { "no" });
+        let word = |on: bool| if on { "yes" } else { "no" };
+        let mut text = format!("dark={}\noutline={}\n", word(self.dark), word(self.outline));
         for path in &self.recent {
             text += &format!("recent={}\n", path.display());
         }

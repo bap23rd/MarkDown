@@ -11,6 +11,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use markdown_core::parse::Image;
 use vello_cpu::Pixmap;
 
+use crate::assets;
 use crate::layout::{Picture, Rect};
 
 type Key = (PathBuf, u32, u32);
@@ -40,14 +41,9 @@ impl Images {
         self.pixels.clear();
     }
 
-    /// Where the picture is on disk. Web addresses are not fetched.
+    /// Where the picture is on disk.
     fn resolve(&self, src: &str) -> Option<PathBuf> {
-        if src.is_empty() || src.contains("://") || src.starts_with("data:") {
-            return None;
-        }
-        let decoded = src.replace("%20", " ");
-        // Joining an absolute path, such as `C:\…`, replaces the folder.
-        Some(self.folder.clone().unwrap_or_default().join(decoded))
+        assets::resolve(src, self.folder.as_deref())
     }
 
     /// Size on screen, in pixels, never wider than `available`.

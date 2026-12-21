@@ -31,7 +31,12 @@ cargo test --profile quick
 cargo run --release --example bench
 ```
 
-Settings and recent files are kept in `%APPDATA%\MarkDown\settings.txt`.
+Paste or drop a picture to add it. It is stored beside the document, in
+`Notes.assets` for `Notes.md`.
+
+Settings and recent files are kept in `%APPDATA%\MarkDown\settings.txt`, and
+pictures pasted into a document that has not been saved yet in `Pasted images`
+next to it.
 
 ## Keys
 
@@ -43,6 +48,7 @@ Settings and recent files are kept in `%APPDATA%\MarkDown\settings.txt`.
 | Ctrl+F, Ctrl+H | Find, replace |
 | Enter, Shift+Enter or F3, Shift+F3 | Next, previous match |
 | Ctrl+/ | Switch between Live and Source |
+| Ctrl+Shift+E | Outline |
 | Ctrl+Shift+L | Dark mode |
 | Alt+F, Alt+E, Alt+V | Open a menu |
 | Ctrl+B, Ctrl+I | Bold, italic |

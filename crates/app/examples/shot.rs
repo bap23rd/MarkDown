@@ -3,7 +3,8 @@
 //! `cargo run --profile quick --example shot -- out.png WIDTH HEIGHT SCALE [step…] file.md…`
 //!
 //! Steps run in order after the files open: `cursor:TEXT`, `select:TEXT`,
-//! `find:TEXT`, `menu:F`, `scroll:N`, `type:TEXT`, `dark`, `source`, `replace`.
+//! `find:TEXT`, `menu:F`, `scroll:N`, `type:TEXT`, `dark`, `source`, `outline`,
+//! `replace`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -45,6 +46,7 @@ fn main() {
             "scroll" => shell.scroll(value.parse().expect("a number")),
             "type" => shell.insert(value),
             "dark" => drop(shell.run(Command::Dark)),
+            "outline" => drop(shell.run(Command::Outline)),
             "source" => drop(shell.run(Command::Source)),
             "replace" => drop(shell.run(Command::Replace)),
             _ => panic!("unknown step {step}"),

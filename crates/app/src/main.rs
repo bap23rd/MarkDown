@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use markdown::assets::{self, Source};
 use markdown::paint::Painter;
 use markdown::settings::Settings;
 use markdown::shell::{Command, Outcome, Shell};
@@ -52,6 +53,8 @@ struct Main {
     shell: Shell,
     clipboard: Option<arboard::Clipboard>,
     modifiers: ModifiersState,
+    /// Files are being dropped, and the first has been placed.
+    dropping: bool,
     /// The page needs drawing again, not just the cursor.
     stale: bool,
     blink_on: bool,
@@ -91,6 +94,7 @@ impl ApplicationHandler<()> for App {
             shell: Shell::new(window.scale_factor() as f32, settings, wake),
             clipboard: None,
             modifiers: ModifiersState::empty(),
+            dropping: false,
             stale: true,
             blink_on: true,
             next_blink: Instant::now() + BLINK,
@@ -156,8 +160,20 @@ impl ApplicationHandler<()> for App {
                 main.window.request_redraw();
             }
             WindowEvent::DroppedFile(path) => {
-                main.open(&path);
+                if assets::is_picture(&path) {
+                    // Several files arrive one at a time; only the first says where.
+                    if !std::mem::replace(&mut main.dropping, true)
+                        && let Some((x, y)) = mouse_position(&main.window)
+                    {
+                        main.shell.drop_at(x, y);
+                    }
+                    main.add_picture(Source::File(path));
+                } else {
+                    main.open(&path);
+                }
+                main.refresh();
             }
+            WindowEvent::HoveredFile(_) => main.dropping = false,
             WindowEvent::ModifiersChanged(modifiers) => main.modifiers = modifiers.state(),
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. }
                 if event.state == ElementState::Pressed =>
@@ -334,11 +350,7 @@ impl Main {
                 self.copy();
                 self.shell.cut();
             }
-            Command::Paste => {
-                if let Some(Ok(text)) = self.clipboard().map(|c| c.get_text()) {
-                    self.shell.paste(&text);
-                }
-            }
+            Command::Paste => self.paste(),
             // The shell does the rest itself.
             _ => {}
         }
@@ -357,6 +369,40 @@ impl Main {
             && let Some(clipboard) = self.clipboard()
         {
             let _ = clipboard.set_text(text);
+        }
+    }
+
+    fn paste(&mut self) {
+        let Some(clipboard) = self.clipboard() else { return };
+        // Spreadsheets and the like offer a picture of their text as well.
+        if let Ok(text) = clipboard.get_text() {
+            return self.shell.paste(&text);
+        }
+        let files = clipboard.get().file_list().unwrap_or_default();
+        let picture = clipboard.get_image();
+        if !self.shell.on_page() {
+            return;
+        }
+        let pictures: Vec<PathBuf> =
+            files.into_iter().filter(|file| assets::is_picture(file)).collect();
+        if !pictures.is_empty() {
+            pictures.into_iter().for_each(|file| self.add_picture(Source::File(file)));
+        } else if let Ok(picture) = picture {
+            self.add_picture(Source::Pixels {
+                width: picture.width as u32,
+                height: picture.height as u32,
+                rgba: picture.bytes.into_owned(),
+            });
+        }
+    }
+
+    fn add_picture(&mut self, source: Source) {
+        let name = match &source {
+            Source::File(file) => file.clone(),
+            Source::Pixels { .. } => PathBuf::from("the pasted image"),
+        };
+        if let Err(error) = self.shell.add_picture(source) {
+            self.report("Could not add", &name, &error);
         }
     }
 
@@ -420,6 +466,26 @@ impl Main {
             .set_description(format!("{what} {}\n\n{error}", path.display()))
             .show();
     }
+}
+
+/// Where the mouse is inside the window. While files are dragged over it, the
+/// window is not told.
+fn mouse_position(window: &Window) -> Option<(f32, f32)> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetCursorPos(point: *mut Point) -> i32;
+    }
+    let mut point = Point::default();
+    // SAFETY: Windows writes two integers to the pointer, which is valid.
+    let known = unsafe { GetCursorPos(&mut point) } != 0;
+    let corner = window.inner_position().ok()?;
+    known.then(|| ((point.x - corner.x) as f32, (point.y - corner.y) as f32))
 }
 
 fn window_theme(dark: bool) -> Theme {

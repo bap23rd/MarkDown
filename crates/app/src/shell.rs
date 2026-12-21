@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
-use crate::editor::{Editor, Move};
+use crate::assets;
+use crate::editor::{Editor, Heading, Move};
 use crate::field::Field;
 use crate::file::File;
 use crate::find;
@@ -23,6 +24,8 @@ const MENU_HEIGHT: f32 = 30.0;
 const TABS_HEIGHT: f32 = 34.0;
 const FIND_HEIGHT: f32 = 42.0;
 const STATUS_HEIGHT: f32 = 26.0;
+const OUTLINE_WIDTH: f32 = 230.0;
+const OUTLINE_ROW: f32 = 26.0;
 const TEXT: f32 = 12.5;
 const DOUBLE_CLICK: Duration = Duration::from_millis(450);
 
@@ -50,6 +53,7 @@ pub enum Command {
     Find,
     Replace,
     Source,
+    Outline,
     Dark,
     NextTab,
     PreviousTab,
@@ -81,6 +85,9 @@ pub enum Target {
     ReplaceOne,
     ReplaceAll,
     CloseFind,
+    Heading(usize),
+    /// The outline, between headings.
+    Outline,
     /// Interface that does nothing, but is not the page either.
     Nothing,
 }
@@ -108,6 +115,17 @@ pub struct Tab {
     pub editor: Editor,
     pub file: File,
     words: (u64, usize),
+    outline: Outline,
+}
+
+#[derive(Default)]
+struct Outline {
+    headings: Vec<Heading>,
+    /// What the headings were read from: revision, and whether as source.
+    made_for: Option<(u64, bool)>,
+    scroll: f32,
+    /// The heading the cursor was under, to notice when that changes.
+    current: Option<usize>,
 }
 
 struct Find {
@@ -184,7 +202,7 @@ impl Shell {
         let mut images = Images::new(self.wake.clone());
         images.set_document(file.path.as_deref());
         let editor = Editor::new(text, self.ui.another(), images);
-        let tab = Tab { editor, file, words: (u64::MAX, 0) };
+        let tab = Tab { editor, file, words: (u64::MAX, 0), outline: Outline::default() };
         // An untouched blank tab is only a placeholder.
         let placeholder = self.tabs.get(self.active).is_some_and(|t| {
             t.file.path.is_none() && t.editor.text().is_empty() && !t.editor.doc.is_dirty()
@@ -223,8 +241,25 @@ impl Shell {
 
     /// Write the active document to `path`, which becomes its file.
     pub fn save(&mut self, path: PathBuf) -> std::io::Result<()> {
+        let holding = self.settings.holding_folder();
         let tab = self.tab();
-        tab.file.save(&path, tab.editor.text())?;
+        let old = tab.file.path.as_deref();
+        let moves = old.is_none_or(|old| !same_path(old, &path));
+        let edits = if moves {
+            assets::bring_along(tab.editor.text(), old, &path, &holding)?
+        } else {
+            vec![]
+        };
+        let amended = !edits.is_empty();
+        if amended {
+            tab.editor.amend(edits);
+        }
+        if let Err(error) = tab.file.save(&path, tab.editor.text()) {
+            if amended {
+                tab.editor.undo();
+            }
+            return Err(error);
+        }
         tab.editor.doc.mark_saved();
         if tab.file.path.as_ref() != Some(&path) {
             tab.editor.images.set_document(Some(&path));
@@ -233,6 +268,29 @@ impl Shell {
         }
         self.settings.remember(&path);
         Ok(())
+    }
+
+    /// Add a picture at the cursor of the active document.
+    pub fn add_picture(&mut self, source: assets::Source) -> std::io::Result<()> {
+        let holding = self.settings.holding_folder();
+        let tab = self.tab();
+        let markdown = assets::add(source, tab.file.path.as_deref(), &holding)?;
+        tab.editor.insert_picture(&markdown);
+        self.focus = Focus::Page;
+        Ok(())
+    }
+
+    /// Move the cursor to where something was dropped.
+    pub fn drop_at(&mut self, x: f32, y: f32) {
+        let page = self.page();
+        if page.contains(x, y) {
+            self.editor().place(x - page.x, y - page.y);
+        }
+    }
+
+    /// Does typing go into the document, rather than a box?
+    pub fn on_page(&self) -> bool {
+        self.focus == Focus::Page
     }
 
     pub fn show_tab(&mut self, i: usize) {
@@ -285,7 +343,8 @@ impl Shell {
         let find = if self.find.is_some() { self.px(FIND_HEIGHT) } else { 0.0 };
         let y = self.px(MENU_HEIGHT) + self.px(TABS_HEIGHT) + find;
         let h = (self.height - y - self.px(STATUS_HEIGHT)).max(1.0);
-        Rect { x: 0.0, y, w: self.width, h }
+        let x = if self.settings.outline { self.px(OUTLINE_WIDTH) } else { 0.0 };
+        Rect { x, y, w: self.width - x, h }
     }
 
     fn arrange(&mut self) {
@@ -316,6 +375,11 @@ impl Shell {
             Command::Find => self.open_find(Focus::Find),
             Command::Replace => self.open_find(Focus::Replace),
             Command::Source => self.editor().toggle_source(),
+            Command::Outline => {
+                self.settings.outline = !self.settings.outline;
+                self.settings.save();
+                self.arrange();
+            }
             Command::Dark => {
                 self.settings.dark = !self.settings.dark;
                 let theme = theme_for(&self.settings);
@@ -358,6 +422,7 @@ impl Shell {
             ("f", false) => Command::Find,
             ("h", false) => Command::Replace,
             ("l", true) => Command::Dark,
+            ("e", true) => Command::Outline,
             ("/", _) => Command::Source,
             _ => return None,
         })
@@ -417,6 +482,7 @@ impl Shell {
                 let source = self.tabs[self.active].editor.engine.source_mode;
                 vec![
                     toggle("Source View", "Ctrl+/", Command::Source, source),
+                    toggle("Outline", "Ctrl+Shift+E", Command::Outline, self.settings.outline),
                     toggle("Dark Mode", "Ctrl+Shift+L", Command::Dark, self.settings.dark),
                     Item::Line,
                     entry("Next Tab", "Ctrl+Tab", Command::NextTab),
@@ -765,7 +831,14 @@ impl Shell {
     fn press(&mut self, target: Target, x: f32) -> Outcome {
         match target {
             Target::Menu(which) => self.menu = Some(OpenMenu { which, item: None }),
-            Target::Item(_) | Target::Nothing => return Outcome::Ignored,
+            Target::Item(_) | Target::Outline | Target::Nothing => return Outcome::Ignored,
+            Target::Heading(i) => {
+                let tab = &mut self.tabs[self.active];
+                if let Some(heading) = tab.outline.headings.get(i) {
+                    tab.editor.jump(heading.at);
+                }
+                self.focus = Focus::Page;
+            }
             Target::Tab(i) => {
                 self.show_tab(i);
                 self.focus = Focus::Page;
@@ -800,7 +873,7 @@ impl Shell {
     fn press_page(&mut self, x: f32, y: f32, extend: bool) -> Outcome {
         self.focus = Focus::Page;
         let page = self.page();
-        let y = y - page.y;
+        let (x, y) = (x - page.x, y - page.y);
         if let Some(thumb) = scroll_thumb(self.editor(), page.w)
             && x >= thumb.x - 4.0
         {
@@ -848,7 +921,7 @@ impl Shell {
         let editor = self.editor();
         if editor.dragging {
             let y = y - page.y;
-            editor.point(x, y, true);
+            editor.point(x - page.x, y, true);
             if y < 0.0 || y > page.h {
                 editor.scroll_by(if y < 0.0 { y } else { y - page.h });
             }
@@ -878,8 +951,15 @@ impl Shell {
     }
 
     pub fn scroll(&mut self, amount: f32) {
-        if self.menu.is_none() {
-            self.editor().scroll_by(amount);
+        if self.menu.is_some() {
+            return;
+        }
+        match self.target(self.mouse.0, self.mouse.1) {
+            Some(Target::Heading(_) | Target::Outline) => {
+                let outline = &mut self.tab().outline;
+                outline.scroll += amount; // Limited when drawn.
+            }
+            _ => self.editor().scroll_by(amount),
         }
     }
 
@@ -913,7 +993,7 @@ impl Shell {
         let place = editor.cursor_rect();
         let top = (place.y - editor.scroll).round();
         let (y0, y1) = (top.max(0.0), (top + place.h).min(page.h));
-        (y1 > y0).then(|| Rect { x: place.x.round(), y: page.y + y0, w, h: y1 - y0 })
+        (y1 > y0).then(|| Rect { x: page.x + place.x.round(), y: page.y + y0, w, h: y1 - y0 })
     }
 
     pub fn title(&mut self) -> String {
@@ -931,6 +1011,7 @@ impl Shell {
         painter.begin(theme.background);
         let page = self.page();
         painter.page(&mut self.tabs[self.active].editor, page);
+        self.draw_outline(painter, page);
         self.draw_tabs(painter);
         self.draw_find(painter);
         self.draw_status(painter);
@@ -1218,6 +1299,67 @@ impl Shell {
             let x = (left + caret).min(area.x + area.w - self.px(4.0)).round();
             self.field_caret = Some(Rect { x, y, w: self.px(1.0).max(1.0), h });
         }
+    }
+
+    fn draw_outline(&mut self, painter: &mut Painter, page: Rect) {
+        if !self.settings.outline {
+            return;
+        }
+        let theme = self.ui.theme;
+        let area = Rect { x: 0.0, w: page.x, ..page };
+        painter.fill(area, theme.panel);
+        let edge = self.px(1.0);
+        painter.fill(Rect { x: area.w - edge, w: edge, ..area }, theme.border);
+        self.hot.push((area, Target::Outline));
+
+        let (row, pad) = (self.px(OUTLINE_ROW), self.px(8.0));
+        let tab = &mut self.tabs[self.active];
+        let from = (tab.editor.doc.revision(), tab.editor.engine.source_mode);
+        if tab.outline.made_for != Some(from) {
+            tab.outline.headings = tab.editor.headings();
+            tab.outline.made_for = Some(from);
+        }
+        let outline = &mut tab.outline;
+        let head = tab.editor.head();
+        let current = outline.headings.partition_point(|h| h.at <= head).checked_sub(1);
+        if current != outline.current {
+            outline.current = current;
+            let top = current.unwrap_or(0) as f32 * row;
+            outline.scroll = outline.scroll.clamp((top + row + 2.0 * pad - area.h).min(top), top);
+        }
+        let total = outline.headings.len() as f32 * row + 2.0 * pad;
+        outline.scroll = outline.scroll.clamp(0.0, (total - area.h).max(0.0)).round();
+        let scroll = outline.scroll;
+
+        if outline.headings.is_empty() {
+            let hint = Rect { y: area.y + pad, h: row, ..area };
+            self.label(painter, "No headings yet", self.px(16.0), hint, true);
+            return;
+        }
+        // Start at the left margin even if the document has no top level.
+        let highest = outline.headings.iter().map(|h| h.level).min().unwrap_or(1);
+        let first = ((scroll - pad) / row).max(0.0) as usize;
+        let shown: Vec<(usize, Heading)> = (first..outline.headings.len())
+            .take((area.h / row) as usize + 2)
+            .map(|i| (i, outline.headings[i].clone()))
+            .collect();
+        painter.clip(area, |painter| {
+            for (i, heading) in shown {
+                let y = area.y + pad + i as f32 * row - scroll;
+                let place = Rect { x: self.px(6.0), y, w: area.w - self.px(13.0), h: row };
+                let target = Target::Heading(i);
+                if self.hover == Some(target) || current == Some(i) {
+                    painter.rounded(place, self.px(4.0), theme.active);
+                }
+                let left = place.x + self.px(10.0) + self.px(13.0) * f32::from(heading.level - highest);
+                let text = self.fit(&heading.text, place.x + place.w - left - self.px(8.0));
+                self.label(painter, &text, left, place, heading.level > highest);
+                // Only the part inside the panel can be clicked.
+                let top = place.y.max(area.y);
+                let bottom = (place.y + place.h).min(area.y + area.h);
+                self.hot.push((Rect { y: top, h: (bottom - top).max(0.0), ..place }, target));
+            }
+        });
     }
 
     fn draw_status(&mut self, painter: &mut Painter) {

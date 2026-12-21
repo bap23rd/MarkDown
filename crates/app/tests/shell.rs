@@ -249,3 +249,57 @@ fn clicking_typing_and_saving_keeps_the_rest_of_the_file() {
         assert_eq!(saved.replace('x', ""), "# First\n\nHello world", "clicked at {y}");
     }
 }
+
+#[test]
+fn the_outline_leads_to_headings() {
+    let mut w = Window::new();
+    let sections: String =
+        (1..=60).map(|n| format!("## Part *{n}*\n\n{}\n\n", "words ".repeat(150))).collect();
+    w.shell.paste(&format!("# Title\n\n```\n# not one\n```\n\n{sections}"));
+    w.shell.run(Command::Outline);
+    w.shell.editor().select(0, 0);
+    // Clicking puts that heading at the top of the page, with the cursor in it.
+    for heading in [5, 0, 9, 3] {
+        assert_eq!(w.click(Target::Heading(heading)), Outcome::Done);
+        let headings = w.shell.editor().headings();
+        assert_eq!(headings.len(), 61);
+        let head = w.shell.editor().head();
+        let under = headings.iter().rposition(|h| h.at <= head);
+        assert_eq!(under, Some(heading), "clicked {heading}");
+        assert!(w.shell.caret().unwrap().y - w.shell.page().y < 60.0);
+    }
+    assert_eq!(w.shell.editor().headings()[1].text, "Part 1");
+
+    // The wheel scrolls whichever side the mouse is over.
+    w.shell.draw(&mut w.painter);
+    let before = w.shell.editor().scroll;
+    w.shell.mouse_moved(100.0, 400.0);
+    w.shell.scroll(100_000.0);
+    assert_eq!(w.shell.editor().scroll, before);
+    assert_eq!(w.click(Target::Heading(60)), Outcome::Done);
+    let source = w.shell.editor().headings();
+    w.shell.run(Command::Source);
+    assert_eq!(w.shell.editor().headings(), source, "the same in the source view");
+}
+
+/// With the outline open the page starts further right, and so must clicks.
+#[test]
+fn clicks_land_correctly_beside_the_outline() {
+    let mut w = Window::new();
+    w.shell.paste("# One\n\nSome words here");
+    for _ in 0..2 {
+        w.shell.run(Command::Outline);
+        let at = w.text().find("words").unwrap();
+        w.shell.editor().select(at, at);
+        w.shell.draw(&mut w.painter);
+        let caret = w.shell.caret().unwrap();
+        w.shell.editor().select(0, 0);
+        w.shell.mouse_moved(caret.x + 1.0, caret.y + caret.h / 2.0);
+        w.shell.mouse_down(false);
+        w.shell.mouse_up();
+        assert_eq!(w.shell.editor().head(), at);
+        w.shell.editor().select(0, 0);
+        w.shell.drop_at(caret.x + 1.0, caret.y + caret.h / 2.0);
+        assert_eq!(w.shell.editor().head(), at);
+    }
+}

@@ -1,5 +1,6 @@
 //! The desktop app, as a library so tests and tools can drive it.
 
+pub mod assets;
 pub mod editor;
 pub mod field;
 pub mod file;

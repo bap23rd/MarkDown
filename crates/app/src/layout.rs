@@ -18,7 +18,8 @@ use crate::images::Images;
 use crate::theme::{self, Color, Theme};
 
 const FONT_CONTENT: &str = "Georgia, 'Segoe UI', serif";
-const FONT_MONO: &str = "'Cascadia Code', Consolas, monospace";
+/// Not Cascadia Code, which joins characters such as `/>` into one symbol.
+const FONT_MONO: &str = "'Cascadia Mono', Consolas, monospace";
 
 const TEXT_SIZE: f32 = 16.0;
 const CODE_SIZE: f32 = 13.5;
