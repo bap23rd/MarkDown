@@ -121,6 +121,31 @@ impl Document {
         self.change.take()
     }
 
+    /// Become a copy of `text`, which another document holds. Not an edit: it
+    /// has no author and cannot be undone here.
+    pub fn mirror(&mut self, text: &str) {
+        let (old, new) = (self.text.as_bytes(), text.as_bytes());
+        let mut start = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        if start == old.len() && start == new.len() {
+            return;
+        }
+        while !(self.text.is_char_boundary(start) && text.is_char_boundary(start)) {
+            start -= 1;
+        }
+        let limit = old.len().min(new.len()) - start;
+        let backwards = old.iter().rev().zip(new.iter().rev()).take(limit);
+        let mut same = backwards.take_while(|(a, b)| a == b).count();
+        while !(self.text.is_char_boundary(old.len() - same)
+            && text.is_char_boundary(new.len() - same))
+        {
+            same -= 1;
+        }
+        let edit = Edit::new(start..old.len() - same, &text[start..new.len() - same]);
+        self.text.replace_range(edit.range.clone(), &edit.insert);
+        let untouched = Change { start, old_end: start, new_end: start };
+        self.change = Some(self.change.unwrap_or(untouched).then(&edit));
+    }
+
     /// Start a new undo step at the next edit (after a cursor move, say).
     pub fn seal(&mut self) {
         self.sealed = true;
@@ -282,6 +307,27 @@ mod tests {
         doc.undo(ME);
         assert_eq!(doc.text(), "");
         assert_eq!(doc.undo(ME), None);
+    }
+
+    #[test]
+    fn mirroring_copies_any_change() {
+        let texts = [
+            "", "a", "aé", "aè", "aa", "aaa", "é\né", "é", "ab\nab", "ab\nab\nab", "日本", "日曜",
+        ];
+        for from in texts {
+            for to in texts {
+                let mut copy = Document::new(from);
+                copy.mirror(to);
+                assert_eq!(copy.text(), to, "from {from:?}");
+                if let Some(change) = copy.take_change() {
+                    assert_eq!(from[..change.start], to[..change.start]);
+                    assert_eq!(from[change.old_end..], to[change.new_end..]);
+                } else {
+                    assert_eq!(from, to);
+                }
+                assert_eq!(copy.undo(ME), None);
+            }
+        }
     }
 
     #[test]

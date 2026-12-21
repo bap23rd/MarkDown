@@ -511,6 +511,14 @@ impl Painter {
         self.stroke(path, f64::from(width), color);
     }
 
+    /// An outline icon given as an SVG path on a 24 by 24 grid.
+    pub fn icon(&mut self, path: &str, x: f32, y: f32, size: f32, color: Color) {
+        let mut path = BezPath::from_svg(path).expect("icons are valid paths");
+        let scale = f64::from(size) / 24.0;
+        path.apply_affine(Affine::translate((f64::from(x), f64::from(y))) * Affine::scale(scale));
+        self.stroke(path, 1.75 * scale, color);
+    }
+
     /// Draw only what falls inside `rect`.
     pub fn clip(&mut self, rect: Rect, draw: impl FnOnce(&mut Self)) {
         let outside = self.narrow(rect);

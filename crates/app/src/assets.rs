@@ -20,10 +20,12 @@ pub enum Source {
     Pixels { width: u32, height: u32, rgba: Vec<u8> },
 }
 
+pub const PICTURES: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp"];
+
 /// Can this file be shown as a picture?
 pub fn is_picture(path: &Path) -> bool {
     let extension = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-    ["png", "jpg", "jpeg", "gif", "webp", "bmp"].contains(&extension.as_str())
+    PICTURES.contains(&extension.as_str())
 }
 
 fn folder_of(document: &Path) -> PathBuf {

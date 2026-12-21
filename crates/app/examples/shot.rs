@@ -4,7 +4,7 @@
 //!
 //! Steps run in order after the files open: `cursor:TEXT`, `select:TEXT`,
 //! `find:TEXT`, `menu:F`, `scroll:N`, `type:TEXT`, `dark`, `source`, `outline`,
-//! `replace`.
+//! `replace`, `split`, `toolbar`, `hover:X,Y`, `click:X,Y`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -43,11 +43,25 @@ fn main() {
             "menu" => {
                 shell.key(&Key::Character(value.into()), None, ModifiersState::ALT);
             }
+            "click" => {
+                shell.draw(&mut Painter::new(width as u32, height as u32));
+                let (x, y) = value.split_once(',').expect("x,y");
+                shell.mouse_moved(x.parse().unwrap(), y.parse().unwrap());
+                shell.mouse_down(false);
+                shell.mouse_up();
+            }
             "scroll" => shell.scroll(value.parse().expect("a number")),
             "type" => shell.insert(value),
             "dark" => drop(shell.run(Command::Dark)),
             "outline" => drop(shell.run(Command::Outline)),
             "source" => drop(shell.run(Command::Source)),
+            "split" => drop(shell.run(Command::Split)),
+            "toolbar" => drop(shell.run(Command::Toolbar)),
+            "hover" => {
+                shell.draw(&mut Painter::new(width as u32, height as u32));
+                let (x, y) = value.split_once(',').expect("x,y");
+                shell.mouse_moved(x.parse().unwrap(), y.parse().unwrap());
+            }
             "replace" => drop(shell.run(Command::Replace)),
             _ => panic!("unknown step {step}"),
         }

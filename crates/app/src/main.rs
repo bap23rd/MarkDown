@@ -77,7 +77,7 @@ impl ApplicationHandler<()> for App {
         let attributes = Window::default_attributes()
             .with_title("MarkDown")
             .with_inner_size(LogicalSize::new(1100.0, 750.0))
-            .with_min_inner_size(LogicalSize::new(640.0, 360.0))
+            .with_min_inner_size(LogicalSize::new(640.0, 420.0))
             .with_visible(false);
         let window = Arc::new(event_loop.create_window(attributes).expect("a window"));
         window.set_ime_allowed(true);
@@ -370,6 +370,15 @@ impl Main {
                 self.shell.cut();
             }
             Command::Paste => self.paste(),
+            Command::Picture => {
+                let files = rfd::FileDialog::new()
+                    .set_parent(&self.window)
+                    .add_filter("Pictures", assets::PICTURES)
+                    .pick_files();
+                for file in files.unwrap_or_default() {
+                    self.add_picture(Source::File(file));
+                }
+            }
             // The shell does the rest itself.
             _ => {}
         }

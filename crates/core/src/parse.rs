@@ -624,17 +624,23 @@ fn tile(text: &str, content: &mut Content) {
         let skipped = &text[from..to];
         let line_start = from > 0 && text.as_bytes()[from - 1] == b'\n';
         let blank = skipped.chars().all(|c| c != '\n' && (c == '>' || c.is_whitespace()));
-        let kind = if line_start && blank {
-            PieceKind::Prefix
-        } else {
+        if line_start && blank {
+            return pieces.push(Piece { range: from..to, kind: PieceKind::Prefix });
+        }
+        // Several elements may start or end here, each owning its own part.
+        let mut at = from;
+        while at < to {
+            let ends = elements.iter().flat_map(|e| [e.start, e.end]);
+            let next = ends.filter(|p| *p > at && *p < to).min().unwrap_or(to);
             let owner = elements
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| e.start <= from && e.end >= to)
+                .filter(|(_, e)| e.start <= at && e.end >= next)
                 .min_by_key(|(_, e)| e.end - e.start);
-            PieceKind::Syntax(owner.map(|(i, _)| i))
-        };
-        pieces.push(Piece { range: from..to, kind });
+            let kind = PieceKind::Syntax(owner.map(|(i, _)| i));
+            pieces.push(Piece { range: at..next, kind });
+            at = next;
+        }
     };
     let mut at = content.range.start;
     for piece in content.pieces.drain(..) {

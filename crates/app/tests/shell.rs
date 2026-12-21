@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use markdown::paint::Painter;
 use markdown::settings::Settings;
-use markdown::shell::{Command, Outcome, Shell, Target};
+use markdown::editor::Format;
+use markdown::shell::{Command, Outcome, Shell, Target, View};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 struct Window {
@@ -319,7 +320,7 @@ fn partial_drawing_matches_drawing_everything() {
     };
     let (mut drawn, mut rows, mut last) = (0, 0, None);
     for step in 0..400 {
-        let action = random(16);
+        let action = random(19);
         let length = w.shell.editor().text().len();
         match action {
             0..=5 => w.shell.insert(["a", " word", "**", "Å", "<c red>x</c>", "\u{301}"][random(6)]),
@@ -342,8 +343,20 @@ fn partial_drawing_matches_drawing_everything() {
             13 => {
                 w.shell.run([Command::Outline, Command::Dark, Command::Source, Command::Find][random(4)]);
             }
+            14 | 15 => {
+                w.click(Target::Menu(random(4)));
+            }
+            16 => {
+                w.shell.run([Command::Split, Command::Toolbar, Command::OtherPane][random(3)]);
+            }
+            17 => {
+                let formats = [Format::Bold, Format::Heading(2), Format::Bullets, Format::Quote];
+                w.shell.run(Command::Format(formats[random(4)]));
+            }
             _ => {
-                w.click(Target::Menu(random(3)));
+                w.shell.mouse_moved(200.0 + random(700) as f32, 200.0 + random(400) as f32);
+                w.shell.mouse_down(false);
+                w.shell.mouse_up();
             }
         }
         w.shell.draw(&mut w.painter);
@@ -380,4 +393,297 @@ fn a_letter_redraws_one_line() {
     assert!(changed.iter().map(|r| r.len()).sum::<usize>() < 130, "{changed:?}");
     w.shell.draw(&mut w.painter);
     assert!(w.painter.changed().is_empty(), "nothing changed, so nothing is drawn");
+}
+
+impl Window {
+    /// Click a place in one half of the split view.
+    fn click_at(&mut self, x: f32, y: f32) {
+        self.shell.mouse_moved(x, y);
+        self.shell.mouse_down(false);
+        self.shell.mouse_up();
+        self.shell.draw(&mut self.painter);
+    }
+
+    #[track_caller]
+    fn check_split(&mut self, text: &str) {
+        self.shell.draw(&mut self.painter);
+        assert_eq!(self.text(), text);
+        assert_eq!(self.shell.tab().beside().expect("two panes").text(), text);
+    }
+}
+
+#[test]
+fn both_halves_of_a_split_edit_one_document() {
+    let folder = Folder::new("split", &[("a.md", "# One\r\n\r\nSome **bold** words\r\n")]);
+    let file = folder.0.join("a.md");
+    let mut w = Window::new();
+    w.shell.open(&file).unwrap();
+    w.shell.editor().select(5, 5);
+    w.click(Target::View(View::Split));
+    let (page, source) = (w.shell.page(), w.shell.other_page().unwrap());
+    assert!(source.x + source.w <= page.x, "the source is on the left");
+    w.type_text("!");
+    w.check_split("# One!\n\nSome **bold** words\n");
+
+    // Click at the end of the source's first line, and type there.
+    w.click_at(source.x + source.w - 40.0, source.y + 52.0);
+    assert_eq!(w.shell.page().x, source.x, "now working in the source");
+    assert_eq!(w.shell.editor().head(), 6);
+    w.type_text("?");
+    w.check_split("# One!?\n\nSome **bold** words\n");
+    w.press(NamedKey::F6);
+    assert_eq!(w.shell.page().x, page.x);
+    w.type_text(" é");
+    w.check_split("# One!? é\n\nSome **bold** words\n");
+
+    // One history, whichever half the edits were made in.
+    let mut seen = vec![];
+    for _ in 0..6 {
+        w.ctrl("z");
+        w.shell.draw(&mut w.painter);
+        let text = w.text();
+        assert_eq!(w.shell.tab().beside().unwrap().text(), text);
+        if seen.last() != Some(&text) {
+            seen.push(text);
+        }
+    }
+    assert_eq!(seen.last().unwrap(), "# One\n\nSome **bold** words\n");
+    assert!(seen.contains(&"# One!\n\nSome **bold** words\n".to_owned()), "{seen:?}");
+    while w.text() != "# One!? é\n\nSome **bold** words\n" {
+        let before = w.text();
+        w.ctrl("y");
+        assert_ne!(w.text(), before);
+    }
+
+    // Saving and closing the split keep everything.
+    w.press(NamedKey::F6);
+    w.shell.save(file.clone()).unwrap();
+    assert!(!w.shell.editor().doc.is_dirty());
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(saved, "# One!? é\r\n\r\nSome **bold** words\r\n");
+    w.click(Target::View(View::Live));
+    assert!(w.shell.other_page().is_none());
+    assert_eq!(w.text(), "# One!? é\n\nSome **bold** words\n");
+    w.ctrl("z");
+    assert_ne!(w.text(), "# One!? é\n\nSome **bold** words\n", "history survives");
+    for view in [View::Source, View::Split, View::Source, View::Live, View::Split, View::Live] {
+        w.click(Target::View(view));
+        assert_eq!(w.shell.tab().view(), view);
+    }
+}
+
+/// What the top of a pane shows, roughly: the section number there.
+fn section(editor: &markdown::editor::Editor) -> usize {
+    editor.text()[..editor.top_position()].matches("## ").count()
+}
+
+#[test]
+fn split_halves_scroll_together() {
+    let mut w = Window::new();
+    let text: String =
+        (1..=80).map(|n| format!("## Part {n}\n\n{}\n\n- a\n- b\n\n", "words ".repeat(70))).collect();
+    w.shell.paste(&text);
+    w.shell.run(Command::Split);
+    w.shell.editor().select(0, 0);
+    w.shell.editor().reveal_cursor();
+    w.shell.draw(&mut w.painter);
+    let (page, source) = (w.shell.page(), w.shell.other_page().unwrap());
+    for over in [page, source] {
+        w.shell.mouse_moved(over.x + 50.0, over.y + 100.0);
+        for amount in [900.0, 4_000.0, 7_000.0, -3_000.0] {
+            w.shell.scroll(amount);
+            w.shell.draw(&mut w.painter);
+            let (a, b) = (section(w.shell.editor()), section(w.shell.tab().beside().unwrap()));
+            assert!(a.abs_diff(b) <= 1, "sections {a} and {b}");
+            assert!(a > 1);
+            // Drawing again must not creep.
+            let at = (w.shell.editor().scroll, w.shell.tab().beside().unwrap().scroll);
+            for _ in 0..3 {
+                w.shell.draw(&mut w.painter);
+            }
+            assert_eq!(at, (w.shell.editor().scroll, w.shell.tab().beside().unwrap().scroll));
+        }
+        for (amount, end) in [(-1e9, true), (1e9, false)] {
+            w.shell.scroll(amount);
+            w.shell.draw(&mut w.painter);
+            let scrolls = [w.shell.editor().scroll, w.shell.tab().beside().unwrap().scroll];
+            assert_eq!(scrolls == [0.0, 0.0], end);
+        }
+        let last = [section(w.shell.editor()), section(w.shell.tab().beside().unwrap())];
+        assert!(last.iter().all(|s| *s > 70), "both reach the end: {last:?}");
+    }
+
+    // Moving the cursor brings the other half along.
+    let at = text.find("Part 40").unwrap();
+    w.shell.editor().jump(at);
+    w.shell.draw(&mut w.painter);
+    let beside = section(w.shell.tab().beside().unwrap());
+    assert!(beside.abs_diff(40) <= 2, "at {beside}");
+}
+
+const DROPDOWNS: std::ops::Range<usize> = 4..10;
+
+impl Window {
+    /// Click a command in the toolbar, opening the dropdown it is in if needed.
+    #[track_caller]
+    fn tool(&mut self, format: Format) {
+        self.shell.draw(&mut self.painter);
+        let target = Target::Tool(Command::Format(format));
+        if self.find(target).is_some() {
+            assert_eq!(self.click(target), Outcome::Done);
+            return;
+        }
+        for menu in DROPDOWNS {
+            self.shell.draw(&mut self.painter);
+            if self.find(Target::Menu(menu)).is_none() {
+                continue;
+            }
+            self.click(Target::Menu(menu));
+            for item in 0..self.shell.menu_commands().len() {
+                if self.shell.menu_commands()[item] == Some(Command::Format(format)) {
+                    self.shell.draw(&mut self.painter);
+                    assert_eq!(self.click(Target::Item(item)), Outcome::Done);
+                    return;
+                }
+            }
+            self.press(NamedKey::Escape);
+        }
+        panic!("no button for {format:?}");
+    }
+
+    fn find(&self, target: Target) -> Option<(f32, f32)> {
+        let (w, h) = (1000, 700);
+        let points = (0..h).step_by(3).flat_map(|y| (0..w).step_by(3).map(move |x| (x, y)));
+        let mut points = points.map(|(x, y)| (x as f32, y as f32));
+        points.find(|(x, y)| self.shell.target(*x, *y) == Some(target))
+    }
+}
+
+#[test]
+fn toolbar_formats_at_any_width() {
+    use Format::*;
+    let mut seen = vec![];
+    for width in [1000.0, 660.0, 560.0, 480.0, 400.0, 360.0] {
+        let mut w = Window::new();
+        w.shell.resize(width, 700.0);
+        w.type_text("word");
+        w.shell.editor().select(0, 4);
+        for (format, text) in [
+            (Bold, "**word**"), (Bold, "word"), (Italic, "*word*"), (Italic, "word"),
+            (Strike, "~~word~~"), (Strike, "word"), (Code, "`word`"), (Code, "word"),
+            (Heading(1), "# word"), (Heading(3), "### word"), (Heading(6), "###### word"),
+            (Heading(0), "word"), (Bullets, "- word"), (Numbers, "1. word"),
+            (Tasks, "- [ ] word"), (Tasks, "word"), (Quote, "> word"), (Quote, "word"),
+            (CodeBlock, "```\nword\n```"), (CodeBlock, "word"),
+        ] {
+            w.tool(format);
+            assert_eq!(w.text(), text, "{format:?} at {width}");
+        }
+        w.shell.editor().format(Bold);
+        assert_eq!(w.shell.editor().formats(), [Bold]);
+        w.shell.editor().select(0, 0);
+        w.tool(Table);
+        w.tool(Row);
+        w.tool(Column);
+        assert!(w.text().contains("| --- | --- | --- | --- |"), "{}", w.text());
+
+        w.shell.draw(&mut w.painter);
+        let shown = DROPDOWNS.filter(|m| w.find(Target::Menu(*m)).is_some()).count();
+        seen.push(shown);
+        // Nothing runs off the window: the last button is inside it.
+        let far = w.find(Target::Tool(Command::Format(Column)));
+        let last = far.or_else(|| w.find(Target::Menu(9))).expect("table buttons");
+        assert!(last.0 + 30.0 < width, "{last:?} at {width}");
+    }
+    // Two arrows with room for everything; five dropdowns with little.
+    assert_eq!((seen[0], *seen.last().unwrap()), (2, 5), "{seen:?}");
+    assert!(seen.is_sorted(), "{seen:?}");
+}
+
+#[test]
+fn toolbar_is_shown_until_hidden() {
+    let folder = Folder::new("toolbar", &[("old.txt", "dark=yes\ntoolbar=no\n")]);
+    let (new, old) = (folder.0.join("new.txt"), folder.0.join("old.txt"));
+    assert!(Settings::load(Some(new.clone())).toolbar);
+    // Written before anyone could have chosen this.
+    assert!(Settings::load(Some(old)).toolbar);
+    let mut shell = Shell::new(1.0, Settings::load(Some(new.clone())), Arc::new(|| {}));
+    shell.run(Command::Toolbar);
+    assert!(!Settings::load(Some(new.clone())).toolbar);
+    shell.run(Command::Toolbar);
+    assert!(Settings::load(Some(new)).toolbar);
+}
+
+#[test]
+fn a_dropdown_whose_button_goes_away_closes() {
+    let mut w = Window::new();
+    w.shell.resize(400.0, 700.0);
+    w.shell.editor().format(Format::Table);
+    w.shell.draw(&mut w.painter);
+    w.click(Target::Menu(9));
+    assert!(!w.shell.menu_commands().is_empty());
+    w.shell.editor().undo();
+    w.shell.draw(&mut w.painter);
+    assert!(w.shell.menu_commands().is_empty());
+    w.type_text("still typing");
+    assert_eq!(w.text(), "still typing");
+}
+
+#[test]
+fn every_menu_fits_the_smallest_window() {
+    let mut w = Window::new();
+    w.shell.resize(640.0, 420.0);
+    w.shell.editor().format(Format::Table);
+    for menu in 0..10 {
+        w.shell.draw(&mut w.painter);
+        if w.find(Target::Menu(menu)).is_none() {
+            continue;
+        }
+        w.click(Target::Menu(menu));
+        w.shell.draw(&mut w.painter);
+        let last = (0..420).rev().find_map(|y| match (0..64).find_map(|x| match w.shell.target(x as f32 * 10.0, y as f32) {
+            Some(Target::Item(i)) => Some(Target::Item(i)),
+            _ => None,
+        }) {
+            Some(Target::Item(i)) => Some((i, y)),
+            _ => None,
+        });
+        let (item, y) = last.expect("an open menu");
+        assert!(y < 419, "menu {menu} runs off the window at item {item}");
+        w.press(NamedKey::Escape);
+    }
+}
+
+#[test]
+fn resizing_and_dark_mode_keep_the_place() {
+    let text: String =
+        (1..=80).map(|n| format!("## Part {n}\n\n{}\n\n- a\n- b\n\n", "words ".repeat(70))).collect();
+    for view in [View::Live, View::Source, View::Split] {
+        let mut w = Window::new();
+        w.shell.paste(&text);
+        w.shell.set_view(view);
+        w.shell.editor().select(0, 0);
+        w.shell.editor().reveal_cursor();
+        for pane in 0..2 {
+            w.shell.scroll(6_000.0);
+            w.shell.draw(&mut w.painter);
+            let before = section(w.shell.editor());
+            assert!(before > 5);
+            for step in 0..20 {
+                match step % 4 {
+                    0 => w.shell.resize(1009.0, 709.0),
+                    1 => w.shell.resize(700.0, 500.0),
+                    2 => drop(w.shell.run(Command::Dark)),
+                    _ => w.shell.resize(1000.0, 700.0),
+                }
+                w.shell.draw(&mut w.painter);
+                let now = section(w.shell.editor());
+                assert!(now.abs_diff(before) <= 1, "{view:?} {pane} {step}: {before} to {now}");
+                if let Some(beside) = w.shell.tab().beside() {
+                    assert!(section(beside).abs_diff(now) <= 1, "{pane} {step}");
+                }
+            }
+            w.shell.run(Command::OtherPane);
+        }
+    }
 }

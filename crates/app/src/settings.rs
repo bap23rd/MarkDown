@@ -8,15 +8,23 @@ use std::path::{Path, PathBuf};
 
 const RECENT: usize = 8;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub dark: bool,
     /// Show the outline beside the page.
     pub outline: bool,
+    /// Show the formatting buttons.
+    pub toolbar: bool,
     /// Most recent first.
     pub recent: Vec<PathBuf>,
     /// `None` keeps settings in memory only.
     file: Option<PathBuf>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { dark: false, outline: false, toolbar: true, recent: vec![], file: None }
+    }
 }
 
 impl Settings {
@@ -36,6 +44,7 @@ impl Settings {
             match line.split_once('=') {
                 Some(("dark", value)) => settings.dark = value == "yes",
                 Some(("outline", value)) => settings.outline = value == "yes",
+                Some(("toolbar", value)) => settings.toolbar = value != "hidden",
                 Some(("recent", path)) if settings.recent.len() < RECENT => {
                     settings.recent.push(path.into());
                 }
@@ -55,6 +64,7 @@ impl Settings {
         let Some(file) = &self.file else { return };
         let word = |on: bool| if on { "yes" } else { "no" };
         let mut text = format!("dark={}\noutline={}\n", word(self.dark), word(self.outline));
+        text += if self.toolbar { "toolbar=shown\n" } else { "toolbar=hidden\n" };
         for path in &self.recent {
             text += &format!("recent={}\n", path.display());
         }

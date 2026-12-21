@@ -1,6 +1,8 @@
 //! The editor: a document, a selection, a scroll position, and the layouts of
 //! whatever is on screen. Knows nothing about the window, so tests can drive it.
 
+mod format;
+
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 
@@ -12,6 +14,8 @@ use parley::{Affinity, Cursor};
 
 use crate::images::Images;
 use crate::layout::{Engine, Float, Rect, RowLayout, TextBox};
+
+pub use format::Format;
 
 /// Text column width, before scaling.
 const COLUMN: f32 = 728.0;
@@ -65,6 +69,8 @@ pub struct Editor {
     column: Option<f32>,
     /// While the mouse is down, text must not shift under it.
     pub dragging: bool,
+    /// Shown beside the editor being worked in, so no syntax is revealed.
+    pub passive: bool,
     /// Search matches to show, in order.
     pub highlights: Vec<Range<usize>>,
     pub scroll: f32,
@@ -86,6 +92,7 @@ impl Editor {
             head: 0,
             column: None,
             dragging: false,
+            passive: false,
             highlights: vec![],
             scroll: 0.0,
             width: 800.0,
@@ -115,6 +122,10 @@ impl Editor {
         self.head
     }
 
+    pub fn anchor(&self) -> usize {
+        self.anchor
+    }
+
     pub fn select(&mut self, anchor: usize, head: usize) {
         self.anchor = anchor.min(self.text().len());
         self.head = head.min(self.text().len());
@@ -142,14 +153,23 @@ impl Editor {
         self.reveal_cursor();
     }
 
-    /// The width, scale, theme or image folder changed.
+    /// The width, scale, theme or image folder changed. The text at the top of
+    /// the view stays there.
     pub fn forget_layouts(&mut self) {
+        let first = self.row_at_y(self.scroll);
+        let past = (self.scroll - self.tops[first]) / self.slots[first].height.max(1.0);
         let width = self.column_width();
         for (slot, row) in self.slots.iter_mut().zip(&self.tree.rows) {
             slot.layout = None;
             slot.height = self.engine.estimate(row, width);
         }
         self.tops_stale = true;
+        // At the very top there is only the margin, which is not in any row.
+        if past >= 0.0 {
+            self.ensure_after_floats(first);
+            self.update_tops();
+            self.scroll = self.tops[first] + past * self.slots[first].height;
+        }
     }
 
     fn column_width(&self) -> f32 {
@@ -221,7 +241,7 @@ impl Editor {
         let inside = |p: usize| range.start <= p && p <= range.end;
         // Only where the cursor is: revealing every selected row would make
         // the text jump about.
-        inside(self.head).then(|| {
+        (inside(self.head) && !self.passive).then(|| {
             let selection = self.selection();
             selection.start.max(range.start)..selection.end.min(range.end)
         })
@@ -499,6 +519,73 @@ impl Editor {
             self.scroll = self.cursor_rect().y - 20.0 * self.engine.scale;
             self.visible();
         }
+    }
+
+    // ---- Beside another view -----------------------------------------------
+
+    /// Take over text edited in another view of the document.
+    pub fn mirror(&mut self, text: &str) {
+        self.doc.mirror(text);
+        self.reparse();
+    }
+
+    /// Put the cursor somewhere it can rest in this view.
+    pub fn settle(&mut self) {
+        let head = self.nearest_stop(self.head);
+        let caret = self.selection().is_empty();
+        self.select(if caret { head } else { self.nearest_stop(self.anchor) }, head);
+    }
+
+    /// Bring the cursor into view, level with where `from` has it. Stays put if
+    /// it is in view already.
+    pub fn show_beside(&mut self, from: &mut Editor) {
+        let level = from.cursor_rect().y - from.scroll;
+        let margin = self.engine.line_height().min(self.height / 4.0);
+        for _ in 0..3 {
+            let cursor = self.cursor_rect();
+            let y = cursor.y - self.scroll;
+            if y >= margin && y + cursor.h <= self.height - margin {
+                break;
+            }
+            let before = self.scroll;
+            self.scroll = cursor.y - level.clamp(0.0, self.height - margin);
+            self.visible();
+            if self.scroll == before {
+                break;
+            }
+        }
+    }
+
+    /// Where in the source the text at the top of the view is, by row.
+    pub fn top_position(&self) -> usize {
+        let i = self.tops.partition_point(|top| *top <= self.scroll).saturating_sub(1);
+        self.tree.rows[i.min(self.tree.rows.len() - 1)].range.end
+    }
+
+    /// Scroll to the text at the top of `from`.
+    pub fn align_with(&mut self, from: &mut Editor) {
+        let first = from.row_at_y(from.scroll);
+        let past = from.scroll - from.tops[first];
+        if past < 0.0 {
+            // In the margin above the first row.
+            self.scroll = from.scroll;
+        } else if from.scroll + from.height >= from.content_height() - 1.0 {
+            self.scroll = f32::MAX;
+        } else {
+            let row = &from.tree.rows[first].range;
+            let within = f64::from(past / from.slots[first].height.max(1.0));
+            let position = row.start as f64 + within * (row.len() + 1) as f64;
+            for _ in 0..3 {
+                let i = self.row_of(position as usize);
+                self.ensure_after_floats(i);
+                self.update_tops();
+                let row = &self.tree.rows[i].range;
+                let within = (position - row.start as f64) / (row.len() + 1) as f64;
+                self.scroll = self.tops[i] + within.clamp(0.0, 1.0) as f32 * self.slots[i].height;
+                self.visible();
+            }
+        }
+        self.visible();
     }
 
     // ---- Mouse -------------------------------------------------------------
@@ -882,6 +969,8 @@ impl Editor {
             if let Some(content) = next.and_then(|n| row.content.get(n)) {
                 self.select(content.range.start, content.range.end);
                 self.reveal_cursor();
+            } else if !back {
+                self.add_row();
             }
             return;
         }
@@ -906,33 +995,6 @@ impl Editor {
             let edit = Edit::new(start..start, " ".repeat(width));
             self.edit(vec![edit], self.anchor + width, head + width);
         }
-    }
-
-    /// Wrap the selection in `mark`, such as `**`, or unwrap it.
-    pub fn toggle_mark(&mut self, mark: &str) {
-        self.doc.seal();
-        let Range { start, end } = self.selection();
-        let n = mark.len();
-        let text = self.text();
-        // With a single `*`, make sure we are not looking at half of a `**`.
-        let run = |s: &str, back: bool| {
-            let c = mark.as_bytes()[0];
-            if back {
-                s.bytes().rev().take_while(|b| *b == c).count()
-            } else {
-                s.bytes().take_while(|b| *b == c).count()
-            }
-        };
-        let wrapped = |count: usize| count == n || count == 3;
-        let marked = wrapped(run(&text[..start], true)) && wrapped(run(&text[end..], false));
-        if marked {
-            let edits = vec![Edit::new(end..end + n, ""), Edit::new(start - n..start, "")];
-            self.edit(edits, start - n, end - n);
-        } else {
-            let edits = vec![Edit::new(end..end, mark), Edit::new(start..start, mark)];
-            self.edit(edits, start + n, end + n);
-        }
-        self.doc.seal();
     }
 
     pub fn undo(&mut self) {
@@ -980,4 +1042,40 @@ fn fingerprint(text: &str, row: &Row) -> u64 {
     // The first heading has no space above it.
     (row.range.start == 0).hash(&mut hasher);
     hasher.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A row whose top edge is exactly at the top of the view is not the start
+    /// of the document.
+    #[test]
+    fn the_place_is_kept_at_the_edge_of_a_row() {
+        let text = format!("## Part\n\n{}\n\n- a\n\n", "words ".repeat(70)).repeat(60);
+        let editor = |width| {
+            let images = Images::new(std::sync::Arc::new(|| {}));
+            let mut e = Editor::new(text.clone(), Engine::new(1.0), images);
+            e.resize(width, 600.0);
+            e
+        };
+        for part in [20, 40] {
+            let row = part * 6;
+            let mut e = editor(900.0);
+            let mut beside = editor(400.0);
+            for _ in 0..3 {
+                e.update_tops();
+                e.scroll = e.tops[row];
+                e.visible();
+            }
+            e.scroll = e.tops[row];
+            beside.align_with(&mut e);
+            let near = |e: &mut Editor| e.row_at_y(e.scroll + 1.0).abs_diff(row) <= 1;
+            assert!(near(&mut beside), "beside, row {row}");
+            e.scroll = e.tops[row];
+            e.resize(500.0, 600.0);
+            e.visible();
+            assert!(near(&mut e), "resized, row {row}");
+        }
+    }
 }

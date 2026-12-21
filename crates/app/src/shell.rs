@@ -3,6 +3,10 @@
 //! Like the editor, this knows nothing about the window. Whatever needs the
 //! system (dialogs, the clipboard) is handed back as a [`Command`].
 
+mod icons;
+mod panes;
+mod toolbar;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,7 +14,7 @@ use std::time::{Duration, Instant};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 use crate::assets;
-use crate::editor::{Editor, Heading, Move};
+use crate::editor::{Editor, Format, Heading, Move};
 use crate::field::Field;
 use crate::file::File;
 use crate::find;
@@ -19,6 +23,8 @@ use crate::layout::{Engine, Rect};
 use crate::paint::{Painter, scroll_thumb};
 use crate::settings::Settings;
 use crate::theme::{self, Theme};
+
+pub use panes::View;
 
 const MENU_HEIGHT: f32 = 30.0;
 const TABS_HEIGHT: f32 = 34.0;
@@ -29,7 +35,12 @@ const OUTLINE_ROW: f32 = 26.0;
 const TEXT: f32 = 12.5;
 const DOUBLE_CLICK: Duration = Duration::from_millis(450);
 
-const MENUS: [&str; 3] = ["File", "Edit", "View"];
+const MENUS: [&str; 4] = ["File", "Edit", "Format", "View"];
+/// Letters that open them with Alt.
+const MENU_KEYS: [&str; 4] = ["f", "e", "o", "v"];
+const FORMAT_MENU: usize = 2;
+const VIEWS: [(&str, View); 3] =
+    [("Live", View::Live), ("Source", View::Source), ("Split", View::Split)];
 
 /// Something the user can ask for, from a menu or the keyboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,11 +59,17 @@ pub enum Command {
     Copy,
     Paste,
     SelectAll,
-    Bold,
-    Italic,
+    Format(Format),
+    /// Choose a picture to add.
+    Picture,
     Find,
     Replace,
+    /// Switch between source and page.
     Source,
+    Split,
+    /// Work in the other half of the split view.
+    OtherPane,
+    Toolbar,
     Outline,
     Dark,
     NextTab,
@@ -72,6 +89,7 @@ pub enum Outcome {
 /// Something under the mouse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
+    /// One of the menus, or past those, a toolbar dropdown.
     Menu(usize),
     Item(usize),
     Tab(usize),
@@ -85,6 +103,8 @@ pub enum Target {
     ReplaceOne,
     ReplaceAll,
     CloseFind,
+    Tool(Command),
+    View(View),
     Heading(usize),
     /// The outline, between headings.
     Outline,
@@ -114,6 +134,7 @@ struct OpenMenu {
 pub struct Tab {
     pub editor: Editor,
     pub file: File,
+    other: Option<panes::Other>,
     words: (u64, usize),
     outline: Outline,
 }
@@ -202,7 +223,13 @@ impl Shell {
         let mut images = Images::new(self.wake.clone());
         images.set_document(file.path.as_deref());
         let editor = Editor::new(text, self.ui.another(), images);
-        let tab = Tab { editor, file, words: (u64::MAX, 0), outline: Outline::default() };
+        let tab = Tab {
+            editor,
+            file,
+            other: None,
+            words: (u64::MAX, 0),
+            outline: Outline::default(),
+        };
         // An untouched blank tab is only a placeholder.
         let placeholder = self.tabs.get(self.active).is_some_and(|t| {
             t.file.path.is_none() && t.editor.text().is_empty() && !t.editor.doc.is_dirty()
@@ -262,8 +289,10 @@ impl Shell {
         }
         tab.editor.doc.mark_saved();
         if tab.file.path.as_ref() != Some(&path) {
-            tab.editor.images.set_document(Some(&path));
-            tab.editor.forget_layouts();
+            for editor in tab.editors() {
+                editor.images.set_document(Some(&path));
+                editor.forget_layouts();
+            }
             tab.file.path = Some(path.clone());
         }
         self.settings.remember(&path);
@@ -282,9 +311,17 @@ impl Shell {
 
     /// Move the cursor to where something was dropped.
     pub fn drop_at(&mut self, x: f32, y: f32) {
+        self.reach(x, y);
         let page = self.page();
         if page.contains(x, y) {
             self.editor().place(x - page.x, y - page.y);
+        }
+    }
+
+    /// Make the pane under a point the one being worked in.
+    fn reach(&mut self, x: f32, y: f32) {
+        if self.other_page().is_some_and(|page| page.contains(x, y)) {
+            self.switch_pane();
         }
     }
 
@@ -329,7 +366,7 @@ impl Shell {
     pub fn set_scale(&mut self, scale: f32) {
         self.ui.scale = scale;
         for tab in &mut self.tabs {
-            tab.editor.set_scale(scale);
+            tab.editors().for_each(|editor| editor.set_scale(scale));
         }
         self.arrange();
     }
@@ -338,18 +375,17 @@ impl Shell {
         (value * self.ui.scale).round()
     }
 
-    /// The part of the window the document has.
-    pub fn page(&self) -> Rect {
-        let find = if self.find.is_some() { self.px(FIND_HEIGHT) } else { 0.0 };
-        let y = self.px(MENU_HEIGHT) + self.px(TABS_HEIGHT) + find;
-        let h = (self.height - y - self.px(STATUS_HEIGHT)).max(1.0);
-        let x = if self.settings.outline { self.px(OUTLINE_WIDTH) } else { 0.0 };
-        Rect { x, y, w: self.width - x, h }
+    fn toolbar_top(&self) -> f32 {
+        self.px(MENU_HEIGHT)
     }
 
-    fn arrange(&mut self) {
-        let page = self.page();
-        self.editor().resize(page.w, page.h);
+    fn tabs_top(&self) -> f32 {
+        let toolbar = if self.settings.toolbar { self.px(toolbar::HEIGHT) } else { 0.0 };
+        self.toolbar_top() + toolbar
+    }
+
+    fn find_top(&self) -> f32 {
+        self.tabs_top() + self.px(TABS_HEIGHT)
     }
 
     // ---- Commands ----------------------------------------------------------
@@ -370,11 +406,28 @@ impl Shell {
                 Some(field) => field.select_all(),
                 None => self.editor().select_all(),
             },
-            Command::Bold => self.editor().toggle_mark("**"),
-            Command::Italic => self.editor().toggle_mark("*"),
+            Command::Format(format) => {
+                self.focus = Focus::Page;
+                self.editor().format(format);
+            }
             Command::Find => self.open_find(Focus::Find),
             Command::Replace => self.open_find(Focus::Replace),
-            Command::Source => self.editor().toggle_source(),
+            Command::Source => {
+                let source = self.tab().view() == View::Source;
+                self.set_view(if source { View::Live } else { View::Source });
+            }
+            Command::Split => {
+                let pane =
+                    if self.editor().engine.source_mode { View::Source } else { View::Live };
+                let split = self.tab().view() == View::Split;
+                self.set_view(if split { pane } else { View::Split });
+            }
+            Command::OtherPane => self.switch_pane(),
+            Command::Toolbar => {
+                self.settings.toolbar = !self.settings.toolbar;
+                self.settings.save();
+                self.arrange();
+            }
             Command::Outline => {
                 self.settings.outline = !self.settings.outline;
                 self.settings.save();
@@ -385,8 +438,10 @@ impl Shell {
                 let theme = theme_for(&self.settings);
                 self.ui.theme = theme;
                 for tab in &mut self.tabs {
-                    tab.editor.engine.theme = theme;
-                    tab.editor.forget_layouts();
+                    for editor in tab.editors() {
+                        editor.engine.theme = theme;
+                        editor.forget_layouts();
+                    }
                 }
                 self.settings.save();
             }
@@ -399,7 +454,8 @@ impl Shell {
             | Command::CloseTab(_)
             | Command::Cut
             | Command::Copy
-            | Command::Paste => return Outcome::Ask(command),
+            | Command::Paste
+            | Command::Picture => return Outcome::Ask(command),
         }
         Outcome::Done
     }
@@ -417,13 +473,27 @@ impl Shell {
             ("c", false) => Command::Copy,
             ("v", _) => Command::Paste,
             ("a", false) => Command::SelectAll,
-            ("b", false) => Command::Bold,
-            ("i", false) => Command::Italic,
+            ("b", false) => Command::Format(Format::Bold),
+            ("i", false) => Command::Format(Format::Italic),
+            ("x", true) => Command::Format(Format::Strike),
+            ("e", false) => Command::Format(Format::Code),
+            ("0", false) => Command::Format(Format::Heading(0)),
+            ("1", false) => Command::Format(Format::Heading(1)),
+            ("2", false) => Command::Format(Format::Heading(2)),
+            ("3", false) => Command::Format(Format::Heading(3)),
+            ("u", true) => Command::Format(Format::Bullets),
+            ("o", true) => Command::Format(Format::Numbers),
+            ("t", true) => Command::Format(Format::Tasks),
+            ("q", true) => Command::Format(Format::Quote),
+            ("k", true) => Command::Format(Format::CodeBlock),
+            ("k", false) => Command::Format(Format::Link),
+            ("t", false) => Command::Format(Format::Table),
             ("f", false) => Command::Find,
             ("h", false) => Command::Replace,
             ("l", true) => Command::Dark,
             ("e", true) => Command::Outline,
             ("/", _) => Command::Source,
+            ("\\", _) => Command::Split,
             _ => return None,
         })
     }
@@ -472,16 +542,50 @@ impl Shell {
                 entry("Paste", "Ctrl+V", Command::Paste),
                 entry("Select All", "Ctrl+A", Command::SelectAll),
                 Item::Line,
-                entry("Bold", "Ctrl+B", Command::Bold),
-                entry("Italic", "Ctrl+I", Command::Italic),
-                Item::Line,
                 entry("Find…", "Ctrl+F", Command::Find),
                 entry("Replace…", "Ctrl+H", Command::Replace),
             ],
+            FORMAT_MENU => {
+                let on = self.tabs[self.active].editor.formats();
+                let format = |label: &str, keys, format| {
+                    toggle(label, keys, Command::Format(format), on.contains(&format))
+                };
+                let mut items = vec![
+                    format("Bold", "Ctrl+B", Format::Bold),
+                    format("Italic", "Ctrl+I", Format::Italic),
+                    format("Strikethrough", "Ctrl+Shift+X", Format::Strike),
+                    format("Code", "Ctrl+E", Format::Code),
+                    Item::Line,
+                    format("Heading 1", "Ctrl+1", Format::Heading(1)),
+                    format("Heading 2", "Ctrl+2", Format::Heading(2)),
+                    format("Heading 3", "Ctrl+3", Format::Heading(3)),
+                    format("Plain Text", "Ctrl+0", Format::Heading(0)),
+                    Item::Line,
+                    format("Bulleted List", "Ctrl+Shift+U", Format::Bullets),
+                    format("Numbered List", "Ctrl+Shift+O", Format::Numbers),
+                    format("Task List", "Ctrl+Shift+T", Format::Tasks),
+                    format("Quote", "Ctrl+Shift+Q", Format::Quote),
+                    format("Code Block", "Ctrl+Shift+K", Format::CodeBlock),
+                    Item::Line,
+                    entry("Link", "Ctrl+K", Command::Format(Format::Link)),
+                    entry("Picture…", "", Command::Picture),
+                    entry("Divider", "", Command::Format(Format::Divider)),
+                    entry("Table", "Ctrl+T", Command::Format(Format::Table)),
+                ];
+                if on.contains(&Format::Row) {
+                    items.push(entry("Add Row Below", "", Command::Format(Format::Row)));
+                    items.push(entry("Add Column Right", "", Command::Format(Format::Column)));
+                }
+                items
+            }
+            dropdown if dropdown >= MENUS.len() => self.dropdown(dropdown - MENUS.len()),
             _ => {
-                let source = self.tabs[self.active].editor.engine.source_mode;
+                let view = self.tabs[self.active].view();
                 vec![
-                    toggle("Source View", "Ctrl+/", Command::Source, source),
+                    toggle("Source View", "Ctrl+/", Command::Source, view == View::Source),
+                    toggle("Split View", "Ctrl+\\", Command::Split, view == View::Split),
+                    Item::Line,
+                    toggle("Toolbar", "", Command::Toolbar, self.settings.toolbar),
                     toggle("Outline", "Ctrl+Shift+E", Command::Outline, self.settings.outline),
                     toggle("Dark Mode", "Ctrl+Shift+L", Command::Dark, self.settings.dark),
                     Item::Line,
@@ -490,6 +594,34 @@ impl Shell {
                 ]
             }
         }
+    }
+
+    /// What the open menu offers, by item; `None` for lines and headings.
+    pub fn menu_commands(&self) -> Vec<Option<Command>> {
+        let items = self.menu.as_ref().map(|m| self.items(m.which)).unwrap_or_default();
+        let command = |item| match item {
+            Item::Entry { command, .. } => Some(command),
+            _ => None,
+        };
+        items.into_iter().map(command).collect()
+    }
+
+    /// Name and keys of a formatting command, for its button.
+    fn name_of(&self, command: Command) -> Option<(String, &'static str)> {
+        match command {
+            // Only in the menu while they can be used.
+            Command::Format(Format::Row) => return Some(("Add Row Below".into(), "")),
+            Command::Format(Format::Column) => return Some(("Add Column Right".into(), "")),
+            // Only in the toolbar.
+            Command::Format(Format::Heading(level @ 4..)) => {
+                return Some((format!("Heading {level}"), ""));
+            }
+            _ => {}
+        }
+        self.items(FORMAT_MENU).into_iter().find_map(|item| match item {
+            Item::Entry { label, keys, command: c, .. } if c == command => Some((label, keys)),
+            _ => None,
+        })
     }
 
     // ---- Find and replace --------------------------------------------------
@@ -529,7 +661,7 @@ impl Shell {
         self.find = None;
         self.focus = Focus::Page;
         for tab in &mut self.tabs {
-            tab.editor.highlights.clear();
+            tab.editors().for_each(|editor| editor.highlights.clear());
         }
         self.arrange();
     }
@@ -537,11 +669,15 @@ impl Shell {
     /// Bring the highlighted matches up to date.
     fn update_matches(&mut self) {
         let Some(find) = &mut self.find else { return };
-        let editor = &mut self.tabs[self.active].editor;
+        let tab = &mut self.tabs[self.active];
+        let editor = &mut tab.editor;
         let query = find.query.text();
         let current = (self.active, editor.doc.revision(), query.to_owned(), find.match_case);
         if find.made_for.as_ref() != Some(&current) {
             editor.highlights = find::matches(editor.text(), query, find.match_case);
+            if let Some(other) = &mut tab.other {
+                other.editor.highlights = editor.highlights.clone();
+            }
             find.made_for = Some(current);
         }
     }
@@ -625,8 +761,7 @@ impl Shell {
             }
             Key::Character(c) if alt && !ctrl => {
                 let c = c.to_lowercase();
-                let named = |m: &str| m.to_lowercase().starts_with(&c);
-                let Some(which) = MENUS.iter().position(|m| named(m)) else {
+                let Some(which) = MENU_KEYS.iter().position(|k| *k == c) else {
                     return Outcome::Ignored;
                 };
                 self.menu = Some(OpenMenu { which, item: None });
@@ -635,6 +770,7 @@ impl Shell {
             Key::Named(NamedKey::Tab) if ctrl => {
                 return self.run(if shift { Command::PreviousTab } else { Command::NextTab });
             }
+            Key::Named(NamedKey::F6) => return self.run(Command::OtherPane),
             Key::Named(NamedKey::F3) if self.find.is_some() => {
                 self.go_to_match(!shift);
                 return Outcome::Done;
@@ -672,6 +808,8 @@ impl Shell {
         match named {
             NamedKey::ArrowDown => menu.item = step(menu.item, 1),
             NamedKey::ArrowUp => menu.item = step(menu.item, -1),
+            // Toolbar dropdowns are not in a row with the menus.
+            NamedKey::ArrowRight | NamedKey::ArrowLeft if which >= MENUS.len() => {}
             NamedKey::ArrowRight | NamedKey::ArrowLeft => {
                 let by = if *named == NamedKey::ArrowRight { 1 } else { MENUS.len() - 1 };
                 *menu = OpenMenu { which: (which + by) % MENUS.len(), item: None };
@@ -797,7 +935,11 @@ impl Shell {
         let (x, y) = self.mouse;
         match self.target(x, y) {
             Some(target) => matches!(target, Target::FindField | Target::ReplaceField),
-            None => self.page().contains(x, y) && x < self.width - self.px(14.0),
+            None => {
+                let bar = self.px(14.0);
+                let over = |page: Rect| page.contains(x, y) && x < page.x + page.w - bar;
+                over(self.page()) || self.other_page().is_some_and(over)
+            }
         }
     }
 
@@ -823,8 +965,14 @@ impl Shell {
         }
         match target {
             Some(target) => self.press(target, x),
-            None if self.page().contains(x, y) => self.press_page(x, y, extend),
-            None => Outcome::Ignored,
+            None => {
+                self.reach(x, y);
+                if self.page().contains(x, y) {
+                    self.press_page(x, y, extend)
+                } else {
+                    Outcome::Ignored
+                }
+            }
         }
     }
 
@@ -832,6 +980,8 @@ impl Shell {
         match target {
             Target::Menu(which) => self.menu = Some(OpenMenu { which, item: None }),
             Target::Item(_) | Target::Outline | Target::Nothing => return Outcome::Ignored,
+            Target::Tool(command) => return self.run(command),
+            Target::View(view) => self.set_view(view),
             Target::Heading(i) => {
                 let tab = &mut self.tabs[self.active];
                 if let Some(heading) = tab.outline.headings.get(i) {
@@ -959,7 +1109,15 @@ impl Shell {
                 let outline = &mut self.tab().outline;
                 outline.scroll += amount; // Limited when drawn.
             }
-            _ => self.editor().scroll_by(amount),
+            _ => {
+                let (x, y) = self.mouse;
+                let over_other = self.other_page().is_some_and(|page| page.contains(x, y));
+                let tab = self.tab();
+                match &mut tab.other {
+                    Some(other) if over_other => other.editor.scroll_by(amount),
+                    _ => tab.editor.scroll_by(amount),
+                }
+            }
         }
     }
 
@@ -1009,13 +1167,14 @@ impl Shell {
         self.hot.clear();
         let theme = self.ui.theme;
         painter.begin(theme.background);
-        let page = self.page();
-        painter.page(&mut self.tabs[self.active].editor, page);
-        self.draw_outline(painter, page);
+        self.draw_pages(painter);
+        self.draw_outline(painter, self.document_area());
+        self.draw_toolbar(painter);
         self.draw_tabs(painter);
         self.draw_find(painter);
         self.draw_status(painter);
         self.draw_menus(painter);
+        self.draw_tip(painter);
         painter.finish();
     }
 
@@ -1052,14 +1211,10 @@ impl Shell {
         let pad = self.px(10.0);
         let mut x = self.px(4.0);
         let open = self.menu.as_ref().map(|m| (m.which, m.item));
-        let mut open_at = 0.0;
         for (i, name) in MENUS.iter().enumerate() {
             let layout = self.ui.label(name, TEXT, theme.text);
             let area = Rect { x, y: self.px(3.0), w: layout.width() + 2.0 * pad, h: bar.h - self.px(6.0) };
             let is_open = open.is_some_and(|(which, _)| which == i);
-            if is_open {
-                open_at = x;
-            }
             if is_open || self.hover == Some(Target::Menu(i)) {
                 painter.rounded(area, self.px(4.0), theme.active);
             }
@@ -1068,13 +1223,25 @@ impl Shell {
             x += area.w;
         }
         let Some((which, chosen)) = open else { return };
+        let button = self.hot.iter().rfind(|(_, t)| *t == Target::Menu(which)).map(|(r, _)| *r);
+        let Some(button) = button else {
+            // The toolbar changed, and the button is gone.
+            self.menu = None;
+            return;
+        };
+        let top = button.y + button.h + self.px(3.0);
+        let width = self.px(if which < MENUS.len() { 270.0 } else { 230.0 });
+        let left = button.x.min(self.width - width - self.px(6.0)).max(0.0);
 
         let items = self.items(which);
-        let (row, line) = (self.px(27.0), self.px(9.0));
+        let (line, edge) = (self.px(9.0), self.px(5.0));
+        // Squeeze a long menu into a low window.
+        let lines = items.iter().filter(|i| matches!(i, Item::Line)).count();
+        let room = self.height - top - 3.0 * edge - lines as f32 * line;
+        let row = self.px(27.0).min((room / (items.len() - lines) as f32).floor());
         let height_of = |item: &Item| if matches!(item, Item::Line) { line } else { row };
-        let edge = self.px(5.0);
         let height = items.iter().map(height_of).sum::<f32>() + 2.0 * edge;
-        let area = Rect { x: open_at, y: bar.h, w: self.px(270.0), h: height };
+        let area = Rect { x: left, y: top, w: width, h: height };
         let thick = self.px(1.0);
         painter.shadow(area, self.px(8.0));
         let outer = Rect {
@@ -1124,7 +1291,7 @@ impl Shell {
     fn draw_tabs(&mut self, painter: &mut Painter) {
         let theme = self.ui.theme;
         let u = self.ui.scale;
-        let bar = Rect { x: 0.0, y: self.px(MENU_HEIGHT), w: self.width, h: self.px(TABS_HEIGHT) };
+        let bar = Rect { x: 0.0, y: self.tabs_top(), w: self.width, h: self.px(TABS_HEIGHT) };
         painter.fill(bar, theme.panel);
         painter.fill(Rect { y: bar.y + bar.h - self.px(1.0), h: self.px(1.0), ..bar }, theme.border);
         self.hot.push((bar, Target::Nothing));
@@ -1208,7 +1375,7 @@ impl Shell {
             (None, None) => format!("{count} found"),
         };
 
-        let y = self.px(MENU_HEIGHT) + self.px(TABS_HEIGHT);
+        let y = self.find_top();
         let bar = Rect { x: 0.0, y, w: self.width, h: self.px(FIND_HEIGHT) };
         painter.fill(bar, theme.background);
         painter.fill(Rect { y: y + bar.h - self.px(1.0), h: self.px(1.0), ..bar }, theme.border);
@@ -1314,9 +1481,14 @@ impl Shell {
 
         let (row, pad) = (self.px(OUTLINE_ROW), self.px(8.0));
         let tab = &mut self.tabs[self.active];
-        let from = (tab.editor.doc.revision(), tab.editor.engine.source_mode);
+        // A live pane has the document parsed already.
+        let editor = match &tab.other {
+            Some(other) if tab.editor.engine.source_mode => &other.editor,
+            _ => &tab.editor,
+        };
+        let from = (tab.editor.doc.revision(), editor.engine.source_mode);
         if tab.outline.made_for != Some(from) {
-            tab.outline.headings = tab.editor.headings();
+            tab.outline.headings = editor.headings();
             tab.outline.made_for = Some(from);
         }
         let outline = &mut tab.outline;
@@ -1373,14 +1545,24 @@ impl Shell {
             tab.words = (revision, tab.editor.text().split_ascii_whitespace().count());
         }
         let words = tab.words.1;
-        let mode = if tab.editor.engine.source_mode { "Source" } else { "Live" };
         let folder = tab.file.path.as_ref().and_then(|p| p.parent());
         let folder = folder.map_or("Not saved yet".into(), |p| p.display().to_string());
-        let info = format!("{words} words     {mode}");
-        let muted = self.ui.theme.muted;
-        let info = self.ui.label(&info, TEXT, muted);
-        let right = self.width - info.width() - self.px(12.0);
-        painter.text(&info, right, bar.y + (h - info.height()) / 2.0, muted);
+        let view = tab.view();
+        let theme = self.ui.theme;
+        let mut right = self.width - self.px(6.0);
+        for (name, which) in VIEWS.into_iter().rev() {
+            let color = if which == view { theme.text } else { theme.muted };
+            let label = self.ui.label(name, TEXT, color);
+            let w = (label.width() + self.px(14.0)).round();
+            let area = Rect { x: right - w, y: bar.y + self.px(3.0), w, h: h - self.px(6.0) };
+            self.button(painter, area, Target::View(which), which == view);
+            let y = bar.y + (h - label.height()) / 2.0;
+            painter.text(&label, area.x + self.px(7.0), y, color);
+            right = area.x - self.px(2.0);
+        }
+        let info = self.ui.label(&format!("{words} words"), TEXT, theme.muted);
+        right -= info.width() + self.px(12.0);
+        painter.text(&info, right, bar.y + (h - info.height()) / 2.0, theme.muted);
         let shown = self.fit(&folder, right - self.px(32.0));
         self.label(painter, &shown, self.px(12.0), bar, true);
     }

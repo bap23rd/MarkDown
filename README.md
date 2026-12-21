@@ -48,10 +48,15 @@ next to it.
 | Ctrl+F, Ctrl+H | Find, replace |
 | Enter, Shift+Enter or F3, Shift+F3 | Next, previous match |
 | Ctrl+/ | Switch between Live and Source |
+| Ctrl+\\, F6 | Split view, switch halves |
 | Ctrl+Shift+E | Outline |
 | Ctrl+Shift+L | Dark mode |
-| Alt+F, Alt+E, Alt+V | Open a menu |
-| Ctrl+B, Ctrl+I | Bold, italic |
+| Alt+F, Alt+E, Alt+O, Alt+V | Open a menu |
+| Ctrl+B, Ctrl+I, Ctrl+E, Ctrl+Shift+X | Bold, italic, code, strikethrough |
+| Ctrl+1 to Ctrl+3, Ctrl+0 | Headings, plain text |
+| Ctrl+Shift+U, Ctrl+Shift+O, Ctrl+Shift+T | Bulleted, numbered, task list |
+| Ctrl+Shift+Q, Ctrl+Shift+K | Quote, code block |
+| Ctrl+K, Ctrl+T | Link, table |
 | Ctrl+Z, Ctrl+Y | Undo, redo |
 | Shift+Enter | Line break within a paragraph |
 | Tab, Shift+Tab | Next or previous table cell; nest or un-nest a list item |
