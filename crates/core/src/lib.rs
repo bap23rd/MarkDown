@@ -6,6 +6,7 @@
 pub mod document;
 pub mod parse;
 pub mod tags;
+pub mod tree;
 pub mod view;
 
-pub use document::{Author, Document, Edit};
+pub use document::{Author, Change, Document, Edit};

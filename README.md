@@ -31,12 +31,20 @@ cargo test --profile quick
 cargo run --release --example bench
 ```
 
+Settings and recent files are kept in `%APPDATA%\MarkDown\settings.txt`.
+
 ## Keys
 
 | Keys | Action |
 |---|---|
-| Ctrl+O, Ctrl+S, Ctrl+Shift+S | Open, save, save as |
+| Ctrl+N, Ctrl+O | New, open |
+| Ctrl+S, Ctrl+Shift+S | Save, save as |
+| Ctrl+W, Ctrl+Tab, Ctrl+Shift+Tab | Close tab, next tab, previous tab |
+| Ctrl+F, Ctrl+H | Find, replace |
+| Enter, Shift+Enter or F3, Shift+F3 | Next, previous match |
 | Ctrl+/ | Switch between Live and Source |
+| Ctrl+Shift+L | Dark mode |
+| Alt+F, Alt+E, Alt+V | Open a menu |
 | Ctrl+B, Ctrl+I | Bold, italic |
 | Ctrl+Z, Ctrl+Y | Undo, redo |
 | Shift+Enter | Line break within a paragraph |

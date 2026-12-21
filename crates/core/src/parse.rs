@@ -129,13 +129,34 @@ pub fn parse(text: &str) -> Vec<Row> {
     let mut builder = Builder::new(text);
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
-    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
-        builder.event(event, range);
+        | Options::ENABLE_TASKLISTS;
+    let start = match front_matter(text) {
+        Some(end) => {
+            builder.rows.push(raw_row(0..end, Style::syntax()));
+            (end + 1).min(text.len())
+        }
+        None => 0,
+    };
+    for (event, range) in Parser::new_ext(&text[start..], options).into_offset_iter() {
+        builder.event(event, range.start + start..range.end + start);
     }
     builder.close_leaf();
     fill_gaps(text, builder.rows)
+}
+
+/// End of the metadata block that may open a document. The parser library also
+/// finds these further down, where `---` is meant as a divider.
+fn front_matter(text: &str) -> Option<usize> {
+    let mut lines = text.split('\n');
+    let mut end = lines.next().filter(|line| line.trim_end() == "---")?.len();
+    for (i, line) in lines.enumerate() {
+        end += 1 + line.len();
+        let closes = matches!(line.trim_end(), "---" | "...");
+        if closes || (i == 0 && line.trim().is_empty()) {
+            return (closes && i > 0).then_some(end);
+        }
+    }
+    None
 }
 
 /// One row per line, nothing hidden, for the source view.

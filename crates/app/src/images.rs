@@ -104,7 +104,7 @@ fn decode((path, w, h): &Key) -> Option<Pixmap> {
     let source = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
     let filter = image::imageops::FilterType::CatmullRom;
     let mut pixels = image::imageops::resize(&source.into_rgba8(), *w, *h, filter).into_raw();
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         let alpha = u16::from(pixel[3]);
         for channel in &mut pixel[..3] {
             *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;

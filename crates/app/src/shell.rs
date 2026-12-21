@@ -1,0 +1,1259 @@
+//! Everything around the page: menus, tabs, the find bar and the status bar.
+//!
+//! Like the editor, this knows nothing about the window. Whatever needs the
+//! system (dialogs, the clipboard) is handed back as a [`Command`].
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+
+use crate::editor::{Editor, Move};
+use crate::field::Field;
+use crate::file::File;
+use crate::find;
+use crate::images::Images;
+use crate::layout::{Engine, Rect};
+use crate::paint::{Painter, scroll_thumb};
+use crate::settings::Settings;
+use crate::theme::{self, Theme};
+
+const MENU_HEIGHT: f32 = 30.0;
+const TABS_HEIGHT: f32 = 34.0;
+const FIND_HEIGHT: f32 = 42.0;
+const STATUS_HEIGHT: f32 = 26.0;
+const TEXT: f32 = 12.5;
+const DOUBLE_CLICK: Duration = Duration::from_millis(450);
+
+const MENUS: [&str; 3] = ["File", "Edit", "View"];
+
+/// Something the user can ask for, from a menu or the keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    New,
+    Open,
+    OpenRecent(usize),
+    ClearRecent,
+    Save,
+    SaveAs,
+    CloseTab(usize),
+    CloseActiveTab,
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+    Bold,
+    Italic,
+    Find,
+    Replace,
+    Source,
+    Dark,
+    NextTab,
+    PreviousTab,
+}
+
+/// What came of some input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Ignored,
+    /// Handled; the window needs drawing.
+    Done,
+    /// Only the window can do this one.
+    Ask(Command),
+}
+
+/// Something under the mouse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Menu(usize),
+    Item(usize),
+    Tab(usize),
+    CloseTab(usize),
+    NewTab,
+    FindField,
+    ReplaceField,
+    PreviousMatch,
+    NextMatch,
+    MatchCase,
+    ReplaceOne,
+    ReplaceAll,
+    CloseFind,
+    /// Interface that does nothing, but is not the page either.
+    Nothing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Focus {
+    Page,
+    Find,
+    Replace,
+}
+
+enum Item {
+    Line,
+    Heading(&'static str),
+    Entry { label: String, keys: &'static str, command: Command, checked: bool },
+}
+
+struct OpenMenu {
+    which: usize,
+    /// Highlighted with the arrow keys or mouse.
+    item: Option<usize>,
+}
+
+pub struct Tab {
+    pub editor: Editor,
+    pub file: File,
+    words: (u64, usize),
+}
+
+struct Find {
+    query: Field,
+    replacement: Field,
+    match_case: bool,
+    /// Where searching starts while the query is being typed.
+    from: usize,
+    /// What the highlights were made for: tab, revision, query, case.
+    made_for: Option<(usize, u64, String, bool)>,
+    message: Option<String>,
+}
+
+pub struct Shell {
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    pub settings: Settings,
+    ui: Engine,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    width: f32,
+    height: f32,
+    menu: Option<OpenMenu>,
+    find: Option<Find>,
+    focus: Focus,
+    /// Clickable areas as last drawn, topmost last.
+    hot: Vec<(Rect, Target)>,
+    hover: Option<Target>,
+    field_caret: Option<Rect>,
+    mouse: (f32, f32),
+    clicks: u8,
+    last_click: Option<Instant>,
+    /// Where in the scroll bar's thumb it was grabbed.
+    scroll_grab: Option<f32>,
+}
+
+impl Shell {
+    pub fn new(scale: f32, settings: Settings, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let mut ui = Engine::new(scale);
+        ui.theme = theme_for(&settings);
+        let mut shell = Self {
+            tabs: vec![],
+            active: 0,
+            settings,
+            ui,
+            wake,
+            width: 800.0,
+            height: 600.0,
+            menu: None,
+            find: None,
+            focus: Focus::Page,
+            hot: vec![],
+            hover: None,
+            field_caret: None,
+            mouse: (-1.0, -1.0),
+            clicks: 0,
+            last_click: None,
+            scroll_grab: None,
+        };
+        shell.add_tab(String::new(), File::default());
+        shell
+    }
+
+    // ---- Tabs --------------------------------------------------------------
+
+    pub fn tab(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active]
+    }
+
+    pub fn editor(&mut self) -> &mut Editor {
+        &mut self.tabs[self.active].editor
+    }
+
+    fn add_tab(&mut self, text: String, file: File) {
+        let mut images = Images::new(self.wake.clone());
+        images.set_document(file.path.as_deref());
+        let editor = Editor::new(text, self.ui.another(), images);
+        let tab = Tab { editor, file, words: (u64::MAX, 0) };
+        // An untouched blank tab is only a placeholder.
+        let placeholder = self.tabs.get(self.active).is_some_and(|t| {
+            t.file.path.is_none() && t.editor.text().is_empty() && !t.editor.doc.is_dirty()
+        });
+        if placeholder && tab.file.path.is_some() {
+            self.tabs[self.active] = tab;
+        } else {
+            let at = (self.active + 1).min(self.tabs.len());
+            self.tabs.insert(at, tab);
+            self.active = at;
+        }
+        self.arrange();
+    }
+
+    /// Show a file, in the tab that already has it if there is one.
+    pub fn open(&mut self, path: &Path) -> std::io::Result<()> {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        let same = |t: &Tab| t.file.path.as_ref().is_some_and(|p| same_path(p, &path));
+        if let Some(open) = self.tabs.iter().position(same) {
+            self.show_tab(open);
+            return Ok(());
+        }
+        match File::open(&path) {
+            Ok((file, text)) => {
+                self.add_tab(text, file);
+                self.focus = Focus::Page;
+                self.settings.remember(&path);
+                Ok(())
+            }
+            Err(error) => {
+                self.settings.forget(&path);
+                Err(error)
+            }
+        }
+    }
+
+    /// Write the active document to `path`, which becomes its file.
+    pub fn save(&mut self, path: PathBuf) -> std::io::Result<()> {
+        let tab = self.tab();
+        tab.file.save(&path, tab.editor.text())?;
+        tab.editor.doc.mark_saved();
+        if tab.file.path.as_ref() != Some(&path) {
+            tab.editor.images.set_document(Some(&path));
+            tab.editor.forget_layouts();
+            tab.file.path = Some(path.clone());
+        }
+        self.settings.remember(&path);
+        Ok(())
+    }
+
+    pub fn show_tab(&mut self, i: usize) {
+        self.active = i.min(self.tabs.len() - 1);
+        self.editor().dragging = false;
+        if let Some(find) = &mut self.find {
+            find.from = 0;
+            find.message = None;
+        }
+        self.arrange();
+    }
+
+    /// Close without asking: the caller has checked for unsaved work.
+    pub fn close_tab(&mut self, i: usize) {
+        self.tabs.remove(i);
+        if self.tabs.is_empty() {
+            self.active = 0;
+            self.add_tab(String::new(), File::default());
+        }
+        let active = if i < self.active { self.active - 1 } else { self.active };
+        self.show_tab(active.min(self.tabs.len() - 1));
+    }
+
+    fn step_tab(&mut self, by: isize) {
+        let count = self.tabs.len() as isize;
+        self.show_tab((self.active as isize + by).rem_euclid(count) as usize);
+    }
+
+    // ---- Layout ------------------------------------------------------------
+
+    pub fn resize(&mut self, width: f32, height: f32) {
+        (self.width, self.height) = (width, height);
+        self.arrange();
+    }
+
+    pub fn set_scale(&mut self, scale: f32) {
+        self.ui.scale = scale;
+        for tab in &mut self.tabs {
+            tab.editor.set_scale(scale);
+        }
+        self.arrange();
+    }
+
+    fn px(&self, value: f32) -> f32 {
+        (value * self.ui.scale).round()
+    }
+
+    /// The part of the window the document has.
+    pub fn page(&self) -> Rect {
+        let find = if self.find.is_some() { self.px(FIND_HEIGHT) } else { 0.0 };
+        let y = self.px(MENU_HEIGHT) + self.px(TABS_HEIGHT) + find;
+        let h = (self.height - y - self.px(STATUS_HEIGHT)).max(1.0);
+        Rect { x: 0.0, y, w: self.width, h }
+    }
+
+    fn arrange(&mut self) {
+        let page = self.page();
+        self.editor().resize(page.w, page.h);
+    }
+
+    // ---- Commands ----------------------------------------------------------
+
+    pub fn run(&mut self, command: Command) -> Outcome {
+        self.menu = None;
+        match command {
+            Command::New => {
+                self.add_tab(String::new(), File::default());
+                self.focus = Focus::Page;
+            }
+            Command::ClearRecent => self.settings.clear_recent(),
+            Command::CloseActiveTab => return Outcome::Ask(Command::CloseTab(self.active)),
+            Command::Undo if self.focus == Focus::Page => self.editor().undo(),
+            Command::Redo if self.focus == Focus::Page => self.editor().redo(),
+            Command::Undo | Command::Redo => {}
+            Command::SelectAll => match self.field() {
+                Some(field) => field.select_all(),
+                None => self.editor().select_all(),
+            },
+            Command::Bold => self.editor().toggle_mark("**"),
+            Command::Italic => self.editor().toggle_mark("*"),
+            Command::Find => self.open_find(Focus::Find),
+            Command::Replace => self.open_find(Focus::Replace),
+            Command::Source => self.editor().toggle_source(),
+            Command::Dark => {
+                self.settings.dark = !self.settings.dark;
+                let theme = theme_for(&self.settings);
+                self.ui.theme = theme;
+                for tab in &mut self.tabs {
+                    tab.editor.engine.theme = theme;
+                    tab.editor.forget_layouts();
+                }
+                self.settings.save();
+            }
+            Command::NextTab => self.step_tab(1),
+            Command::PreviousTab => self.step_tab(-1),
+            Command::Open
+            | Command::OpenRecent(_)
+            | Command::Save
+            | Command::SaveAs
+            | Command::CloseTab(_)
+            | Command::Cut
+            | Command::Copy
+            | Command::Paste => return Outcome::Ask(command),
+        }
+        Outcome::Done
+    }
+
+    fn shortcut(c: &str, shift: bool) -> Option<Command> {
+        Some(match (c.to_lowercase().as_str(), shift) {
+            ("n", false) => Command::New,
+            ("o", false) => Command::Open,
+            ("s", false) => Command::Save,
+            ("s", true) => Command::SaveAs,
+            ("w", false) => Command::CloseActiveTab,
+            ("z", false) => Command::Undo,
+            ("y", false) | ("z", true) => Command::Redo,
+            ("x", false) => Command::Cut,
+            ("c", false) => Command::Copy,
+            ("v", _) => Command::Paste,
+            ("a", false) => Command::SelectAll,
+            ("b", false) => Command::Bold,
+            ("i", false) => Command::Italic,
+            ("f", false) => Command::Find,
+            ("h", false) => Command::Replace,
+            ("l", true) => Command::Dark,
+            ("/", _) => Command::Source,
+            _ => return None,
+        })
+    }
+
+    fn items(&self, menu: usize) -> Vec<Item> {
+        let entry = |label: &str, keys, command| Item::Entry {
+            label: label.to_owned(),
+            keys,
+            command,
+            checked: false,
+        };
+        let toggle = |label: &str, keys, command, checked| Item::Entry {
+            label: label.to_owned(),
+            keys,
+            command,
+            checked,
+        };
+        match menu {
+            0 => {
+                let mut items = vec![
+                    entry("New", "Ctrl+N", Command::New),
+                    entry("Open…", "Ctrl+O", Command::Open),
+                    Item::Line,
+                    entry("Save", "Ctrl+S", Command::Save),
+                    entry("Save As…", "Ctrl+Shift+S", Command::SaveAs),
+                    Item::Line,
+                ];
+                if !self.settings.recent.is_empty() {
+                    items.push(Item::Heading("Recent"));
+                    for (i, path) in self.settings.recent.iter().enumerate() {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        items.push(entry(&name, "", Command::OpenRecent(i)));
+                    }
+                    items.push(entry("Clear Recent Files", "", Command::ClearRecent));
+                    items.push(Item::Line);
+                }
+                items.push(entry("Close Tab", "Ctrl+W", Command::CloseActiveTab));
+                items
+            }
+            1 => vec![
+                entry("Undo", "Ctrl+Z", Command::Undo),
+                entry("Redo", "Ctrl+Y", Command::Redo),
+                Item::Line,
+                entry("Cut", "Ctrl+X", Command::Cut),
+                entry("Copy", "Ctrl+C", Command::Copy),
+                entry("Paste", "Ctrl+V", Command::Paste),
+                entry("Select All", "Ctrl+A", Command::SelectAll),
+                Item::Line,
+                entry("Bold", "Ctrl+B", Command::Bold),
+                entry("Italic", "Ctrl+I", Command::Italic),
+                Item::Line,
+                entry("Find…", "Ctrl+F", Command::Find),
+                entry("Replace…", "Ctrl+H", Command::Replace),
+            ],
+            _ => {
+                let source = self.tabs[self.active].editor.engine.source_mode;
+                vec![
+                    toggle("Source View", "Ctrl+/", Command::Source, source),
+                    toggle("Dark Mode", "Ctrl+Shift+L", Command::Dark, self.settings.dark),
+                    Item::Line,
+                    entry("Next Tab", "Ctrl+Tab", Command::NextTab),
+                    entry("Previous Tab", "Ctrl+Shift+Tab", Command::PreviousTab),
+                ]
+            }
+        }
+    }
+
+    // ---- Find and replace --------------------------------------------------
+
+    fn field(&mut self) -> Option<&mut Field> {
+        let find = self.find.as_mut()?;
+        match self.focus {
+            Focus::Page => None,
+            Focus::Find => Some(&mut find.query),
+            Focus::Replace => Some(&mut find.replacement),
+        }
+    }
+
+    fn open_find(&mut self, focus: Focus) {
+        let from = self.editor().selection().start;
+        let selected = self.editor().selected_text().to_owned();
+        let find = self.find.get_or_insert_with(|| Find {
+            query: Field::default(),
+            replacement: Field::default(),
+            match_case: false,
+            from,
+            made_for: None,
+            message: None,
+        });
+        find.from = from;
+        find.message = None;
+        if !selected.is_empty() && !selected.contains('\n') {
+            find.query.set(&selected);
+        }
+        find.query.select_all();
+        find.replacement.select_all();
+        self.focus = if find.query.text().is_empty() { Focus::Find } else { focus };
+        self.arrange();
+    }
+
+    fn close_find(&mut self) {
+        self.find = None;
+        self.focus = Focus::Page;
+        for tab in &mut self.tabs {
+            tab.editor.highlights.clear();
+        }
+        self.arrange();
+    }
+
+    /// Bring the highlighted matches up to date.
+    fn update_matches(&mut self) {
+        let Some(find) = &mut self.find else { return };
+        let editor = &mut self.tabs[self.active].editor;
+        let query = find.query.text();
+        let current = (self.active, editor.doc.revision(), query.to_owned(), find.match_case);
+        if find.made_for.as_ref() != Some(&current) {
+            editor.highlights = find::matches(editor.text(), query, find.match_case);
+            find.made_for = Some(current);
+        }
+    }
+
+    /// The query changed: show the first match from where the search began.
+    fn search_as_typed(&mut self) {
+        self.update_matches();
+        let Some(find) = &mut self.find else { return };
+        find.message = None;
+        let editor = &mut self.tabs[self.active].editor;
+        let at = editor.highlights.partition_point(|m| m.start < find.from);
+        match editor.highlights.get(at).or(editor.highlights.first()).cloned() {
+            Some(found) => editor.select(found.start, found.end),
+            None => editor.select(find.from, find.from),
+        }
+        editor.reveal_cursor();
+    }
+
+    fn go_to_match(&mut self, forward: bool) {
+        self.update_matches();
+        let Some(find) = &mut self.find else { return };
+        find.message = None;
+        let editor = &mut self.tabs[self.active].editor;
+        let selection = editor.selection();
+        let found = if forward {
+            let past = if selection.is_empty() { selection.start } else { selection.end };
+            let at = editor.highlights.partition_point(|m| m.start < past);
+            editor.highlights.get(at).or(editor.highlights.first())
+        } else {
+            let at = editor.highlights.partition_point(|m| m.end <= selection.start);
+            at.checked_sub(1).map_or(editor.highlights.last(), |i| editor.highlights.get(i))
+        };
+        if let Some(found) = found.cloned() {
+            editor.select(found.start, found.end);
+            editor.reveal_cursor();
+            find.from = found.start;
+        }
+    }
+
+    fn replace_one(&mut self) {
+        self.update_matches();
+        let Some(find) = &self.find else { return };
+        let editor = &mut self.tabs[self.active].editor;
+        let selection = editor.selection();
+        if editor.highlights.contains(&selection) {
+            editor.doc.seal();
+            editor.replace(selection, find.replacement.text());
+            editor.doc.seal();
+        }
+        self.go_to_match(true);
+    }
+
+    fn replace_all(&mut self) {
+        self.update_matches();
+        let Some(find) = &mut self.find else { return };
+        let editor = &mut self.tabs[self.active].editor;
+        let ranges = std::mem::take(&mut editor.highlights);
+        find.message = Some(match ranges.len() {
+            1 => "1 replaced".into(),
+            n => format!("{n} replaced"),
+        });
+        editor.replace_all(&ranges, find.replacement.text());
+        find.made_for = None;
+    }
+
+    // ---- Keyboard ----------------------------------------------------------
+
+    /// `text` is what the key types, if anything.
+    pub fn key(&mut self, key: &Key, text: Option<&str>, modifiers: ModifiersState) -> Outcome {
+        let (ctrl, shift) = (modifiers.control_key(), modifiers.shift_key());
+        let alt = modifiers.alt_key();
+        if self.menu.is_some()
+            && let Some(outcome) = self.menu_key(key)
+        {
+            return outcome;
+        }
+        match key {
+            // AltGr arrives as Ctrl+Alt and types characters.
+            Key::Character(c) if ctrl && !alt => {
+                return Self::shortcut(c, shift).map_or(Outcome::Ignored, |c| self.run(c));
+            }
+            Key::Character(c) if alt && !ctrl => {
+                let c = c.to_lowercase();
+                let named = |m: &str| m.to_lowercase().starts_with(&c);
+                let Some(which) = MENUS.iter().position(|m| named(m)) else {
+                    return Outcome::Ignored;
+                };
+                self.menu = Some(OpenMenu { which, item: None });
+                return Outcome::Done;
+            }
+            Key::Named(NamedKey::Tab) if ctrl => {
+                return self.run(if shift { Command::PreviousTab } else { Command::NextTab });
+            }
+            Key::Named(NamedKey::F3) if self.find.is_some() => {
+                self.go_to_match(!shift);
+                return Outcome::Done;
+            }
+            Key::Named(NamedKey::Escape) if self.find.is_some() => {
+                self.close_find();
+                return Outcome::Done;
+            }
+            _ => {}
+        }
+        if self.focus != Focus::Page {
+            return self.field_key(key, text, ctrl, shift);
+        }
+        self.page_key(key, text, ctrl, shift)
+    }
+
+    fn menu_key(&mut self, key: &Key) -> Option<Outcome> {
+        let Key::Named(named) = key else {
+            self.menu = None;
+            return None;
+        };
+        let which = self.menu.as_ref()?.which;
+        let items = self.items(which);
+        let menu = self.menu.as_mut()?;
+        let step = |from: Option<usize>, by: isize| {
+            let count = items.len() as isize;
+            let mut at = from.map_or(if by > 0 { -1 } else { count }, |i| i as isize);
+            loop {
+                at = (at + by).rem_euclid(count);
+                if matches!(items[at as usize], Item::Entry { .. }) {
+                    return Some(at as usize);
+                }
+            }
+        };
+        match named {
+            NamedKey::ArrowDown => menu.item = step(menu.item, 1),
+            NamedKey::ArrowUp => menu.item = step(menu.item, -1),
+            NamedKey::ArrowRight | NamedKey::ArrowLeft => {
+                let by = if *named == NamedKey::ArrowRight { 1 } else { MENUS.len() - 1 };
+                *menu = OpenMenu { which: (which + by) % MENUS.len(), item: None };
+            }
+            NamedKey::Enter => {
+                if let Some(Item::Entry { command, .. }) = menu.item.map(|i| &items[i]) {
+                    return Some(self.run(*command));
+                }
+            }
+            NamedKey::Escape => self.menu = None,
+            // Holding Alt to reach a menu must not close it again.
+            NamedKey::Alt | NamedKey::Control | NamedKey::Shift => return Some(Outcome::Ignored),
+            _ => {
+                self.menu = None;
+                return None;
+            }
+        }
+        Some(Outcome::Done)
+    }
+
+    fn field_key(&mut self, key: &Key, text: Option<&str>, ctrl: bool, shift: bool) -> Outcome {
+        match key {
+            Key::Named(NamedKey::Enter) if self.focus == Focus::Find => self.go_to_match(!shift),
+            Key::Named(NamedKey::Enter) => self.replace_one(),
+            Key::Named(NamedKey::Tab) => {
+                let to_replace = self.focus == Focus::Find;
+                self.focus = if to_replace { Focus::Replace } else { Focus::Find };
+                self.field().unwrap().select_all();
+            }
+            _ => {
+                let Some(field) = self.field() else { return Outcome::Ignored };
+                let before = field.text().to_owned();
+                if !field.key(key, text, ctrl, shift) {
+                    return Outcome::Ignored;
+                }
+                if field.text() != before && self.focus == Focus::Find {
+                    self.search_as_typed();
+                }
+            }
+        }
+        Outcome::Done
+    }
+
+    fn page_key(&mut self, key: &Key, text: Option<&str>, ctrl: bool, shift: bool) -> Outcome {
+        let editor = self.editor();
+        match key {
+            Key::Named(named) => match named {
+                NamedKey::ArrowLeft if ctrl => editor.go(Move::WordLeft, shift),
+                NamedKey::ArrowRight if ctrl => editor.go(Move::WordRight, shift),
+                NamedKey::ArrowLeft => editor.go(Move::Left, shift),
+                NamedKey::ArrowRight => editor.go(Move::Right, shift),
+                NamedKey::ArrowUp => editor.go(Move::Up, shift),
+                NamedKey::ArrowDown => editor.go(Move::Down, shift),
+                NamedKey::PageUp => editor.go(Move::PageUp, shift),
+                NamedKey::PageDown => editor.go(Move::PageDown, shift),
+                NamedKey::Home if ctrl => editor.go(Move::DocStart, shift),
+                NamedKey::End if ctrl => editor.go(Move::DocEnd, shift),
+                NamedKey::Home => editor.go(Move::LineStart, shift),
+                NamedKey::End => editor.go(Move::LineEnd, shift),
+                NamedKey::Backspace if ctrl => editor.delete(Move::WordLeft),
+                NamedKey::Delete if ctrl => editor.delete(Move::WordRight),
+                NamedKey::Backspace => editor.delete(Move::Left),
+                NamedKey::Delete => editor.delete(Move::Right),
+                NamedKey::Enter if shift => editor.line_break(),
+                NamedKey::Enter => editor.enter(),
+                NamedKey::Tab => editor.tab(shift),
+                NamedKey::Space if !ctrl => editor.insert(" "),
+                _ => return Outcome::Ignored,
+            },
+            _ => match text {
+                Some(text) if !text.is_empty() && !text.chars().any(char::is_control) => {
+                    editor.insert(text)
+                }
+                _ => return Outcome::Ignored,
+            },
+        }
+        Outcome::Done
+    }
+
+    /// Text from an input method, going wherever typing goes.
+    pub fn insert(&mut self, text: &str) {
+        match self.field() {
+            Some(field) => {
+                field.insert(text);
+                if self.focus == Focus::Find {
+                    self.search_as_typed();
+                }
+            }
+            None => self.editor().insert(text),
+        }
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        match self.focus {
+            Focus::Page => self.editor().paste(text),
+            _ => self.insert(text.lines().next().unwrap_or("")),
+        }
+    }
+
+    pub fn copied(&mut self) -> String {
+        match self.field() {
+            Some(field) => field.selected().to_owned(),
+            None => self.editor().selected_text().to_owned(),
+        }
+    }
+
+    pub fn cut(&mut self) {
+        if self.focus != Focus::Page {
+            self.insert("");
+        } else if !self.editor().selection().is_empty() {
+            self.editor().delete(Move::Left);
+        }
+    }
+
+    // ---- Mouse -------------------------------------------------------------
+
+    pub fn target(&self, x: f32, y: f32) -> Option<Target> {
+        self.hot.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, t)| *t)
+    }
+
+    /// Is the mouse over something to type in?
+    pub fn over_text(&self) -> bool {
+        let (x, y) = self.mouse;
+        match self.target(x, y) {
+            Some(target) => matches!(target, Target::FindField | Target::ReplaceField),
+            None => self.page().contains(x, y) && x < self.width - self.px(14.0),
+        }
+    }
+
+    pub fn mouse_down(&mut self, extend: bool) -> Outcome {
+        let (x, y) = self.mouse;
+        let target = self.target(x, y);
+        if let Some(menu) = &self.menu {
+            let which = menu.which;
+            match target {
+                Some(Target::Item(i)) => {
+                    return match self.items(which).get(i) {
+                        Some(Item::Entry { command, .. }) => self.run(*command),
+                        _ => Outcome::Ignored,
+                    };
+                }
+                Some(Target::Menu(m)) if m != which => {}
+                // Anywhere else only closes the menu.
+                _ => {
+                    self.menu = None;
+                    return Outcome::Done;
+                }
+            }
+        }
+        match target {
+            Some(target) => self.press(target, x),
+            None if self.page().contains(x, y) => self.press_page(x, y, extend),
+            None => Outcome::Ignored,
+        }
+    }
+
+    fn press(&mut self, target: Target, x: f32) -> Outcome {
+        match target {
+            Target::Menu(which) => self.menu = Some(OpenMenu { which, item: None }),
+            Target::Item(_) | Target::Nothing => return Outcome::Ignored,
+            Target::Tab(i) => {
+                self.show_tab(i);
+                self.focus = Focus::Page;
+            }
+            Target::CloseTab(i) => return Outcome::Ask(Command::CloseTab(i)),
+            Target::NewTab => return self.run(Command::New),
+            Target::FindField | Target::ReplaceField => {
+                let find = target == Target::FindField;
+                self.focus = if find { Focus::Find } else { Focus::Replace };
+                let area = self.hot.iter().find(|(_, t)| *t == target).map(|(r, _)| *r);
+                let left = area.map_or(0.0, |r| r.x + self.px(8.0));
+                let shown = self.field().unwrap().text().to_owned();
+                let color = self.ui.theme.text;
+                let layout = self.ui.label(&shown, TEXT, color);
+                self.field().unwrap().click(&layout, x - left);
+            }
+            Target::PreviousMatch => self.go_to_match(false),
+            Target::NextMatch => self.go_to_match(true),
+            Target::MatchCase => {
+                if let Some(find) = &mut self.find {
+                    find.match_case = !find.match_case;
+                }
+                self.search_as_typed();
+            }
+            Target::ReplaceOne => self.replace_one(),
+            Target::ReplaceAll => self.replace_all(),
+            Target::CloseFind => self.close_find(),
+        }
+        Outcome::Done
+    }
+
+    fn press_page(&mut self, x: f32, y: f32, extend: bool) -> Outcome {
+        self.focus = Focus::Page;
+        let page = self.page();
+        let y = y - page.y;
+        if let Some(thumb) = scroll_thumb(self.editor(), page.w)
+            && x >= thumb.x - 4.0
+        {
+            let inside = y >= thumb.y && y < thumb.y + thumb.h;
+            self.scroll_grab = Some(if inside { y - thumb.y } else { thumb.h / 2.0 });
+            self.drag_scroll(y);
+            return Outcome::Done;
+        }
+        let again = self.last_click.is_some_and(|t| t.elapsed() < DOUBLE_CLICK);
+        self.clicks = if again { self.clicks % 3 + 1 } else { 1 };
+        self.last_click = Some(Instant::now());
+        let clicks = self.clicks;
+        let editor = self.editor();
+        editor.doc.seal();
+        match clicks {
+            1 => {
+                editor.point(x, y, extend);
+                editor.dragging = true;
+            }
+            2 => editor.select_word_at(x, y),
+            _ => editor.select_row_at(x, y),
+        }
+        Outcome::Done
+    }
+
+    /// Middle click closes a tab.
+    pub fn middle_down(&mut self) -> Outcome {
+        match self.target(self.mouse.0, self.mouse.1) {
+            Some(Target::Tab(i) | Target::CloseTab(i)) => Outcome::Ask(Command::CloseTab(i)),
+            _ => Outcome::Ignored,
+        }
+    }
+
+    pub fn mouse_moved(&mut self, x: f32, y: f32) -> Outcome {
+        // Moving to a new spot is not a double click.
+        if (x - self.mouse.0).abs() + (y - self.mouse.1).abs() > 4.0 {
+            self.clicks = 0;
+        }
+        self.mouse = (x, y);
+        let page = self.page();
+        if self.scroll_grab.is_some() {
+            self.drag_scroll(y - page.y);
+            return Outcome::Done;
+        }
+        let editor = self.editor();
+        if editor.dragging {
+            let y = y - page.y;
+            editor.point(x, y, true);
+            if y < 0.0 || y > page.h {
+                editor.scroll_by(if y < 0.0 { y } else { y - page.h });
+            }
+            return Outcome::Done;
+        }
+        let hover = self.target(x, y);
+        if hover == self.hover {
+            return Outcome::Ignored;
+        }
+        self.hover = hover;
+        if let Some(menu) = &mut self.menu {
+            match hover {
+                Some(Target::Item(i)) => menu.item = Some(i),
+                // With one menu open, pointing at another opens it.
+                Some(Target::Menu(which)) if which != menu.which => {
+                    *menu = OpenMenu { which, item: None }
+                }
+                _ => menu.item = None,
+            }
+        }
+        Outcome::Done
+    }
+
+    pub fn mouse_up(&mut self) -> Outcome {
+        self.scroll_grab = None;
+        if std::mem::take(&mut self.editor().dragging) { Outcome::Done } else { Outcome::Ignored }
+    }
+
+    pub fn scroll(&mut self, amount: f32) {
+        if self.menu.is_none() {
+            self.editor().scroll_by(amount);
+        }
+    }
+
+    fn drag_scroll(&mut self, y: f32) {
+        let Some(grab) = self.scroll_grab else { return };
+        let page = self.page();
+        let editor = self.editor();
+        if let Some(thumb) = scroll_thumb(editor, page.w) {
+            let share = (y - grab) / (page.h - thumb.h).max(1.0);
+            let target = share * (editor.content_height() - page.h);
+            editor.scroll_by(target - editor.scroll);
+        }
+    }
+
+    // ---- Drawing -----------------------------------------------------------
+
+    /// Where to draw the blinking cursor, if anywhere.
+    pub fn caret(&mut self) -> Option<Rect> {
+        if self.menu.is_some() {
+            return None;
+        }
+        if self.focus != Focus::Page {
+            return self.field_caret;
+        }
+        let page = self.page();
+        let w = (1.4 * self.ui.scale).round().max(1.0);
+        let editor = self.editor();
+        if !editor.selection().is_empty() {
+            return None;
+        }
+        let place = editor.cursor_rect();
+        let top = (place.y - editor.scroll).round();
+        let (y0, y1) = (top.max(0.0), (top + place.h).min(page.h));
+        (y1 > y0).then(|| Rect { x: place.x.round(), y: page.y + y0, w, h: y1 - y0 })
+    }
+
+    pub fn title(&mut self) -> String {
+        let tab = self.tab();
+        let dirty = if tab.editor.doc.is_dirty() { "• " } else { "" };
+        format!("{dirty}{} - MarkDown", tab.file.name())
+    }
+
+    /// Draw everything except the blinking cursor, which the window adds so
+    /// that a blink does not mean drawing the page again.
+    pub fn draw(&mut self, painter: &mut Painter) {
+        self.update_matches();
+        self.hot.clear();
+        let theme = self.ui.theme;
+        painter.begin(theme.background);
+        let page = self.page();
+        painter.page(&mut self.tabs[self.active].editor, page);
+        self.draw_tabs(painter);
+        self.draw_find(painter);
+        self.draw_status(painter);
+        self.draw_menus(painter);
+        painter.finish();
+    }
+
+    fn label(&mut self, painter: &mut Painter, text: &str, x: f32, area: Rect, muted: bool) -> f32 {
+        let theme = self.ui.theme;
+        let color = if muted { theme.muted } else { theme.text };
+        let layout = self.ui.label(text, TEXT, color);
+        painter.text(&layout, x, (area.y + (area.h - layout.height()) / 2.0).round(), color);
+        layout.width()
+    }
+
+    /// Shorten `text` to fit, ending in an ellipsis.
+    fn fit(&mut self, text: &str, width: f32) -> String {
+        let color = self.ui.theme.text;
+        if self.ui.label(text, TEXT, color).width() <= width {
+            return text.to_owned();
+        }
+        let ends: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+        let shorten = |i: usize| format!("{}…", text[..ends[i]].trim_end());
+        let (mut low, mut high) = (0, ends.len());
+        while low + 1 < high {
+            let middle = (low + high) / 2;
+            let fits = self.ui.label(&shorten(middle), TEXT, color).width() <= width;
+            if fits { low = middle } else { high = middle }
+        }
+        shorten(low)
+    }
+
+    fn draw_menus(&mut self, painter: &mut Painter) {
+        let theme = self.ui.theme;
+        let bar = Rect { x: 0.0, y: 0.0, w: self.width, h: self.px(MENU_HEIGHT) };
+        painter.fill(bar, theme.panel);
+        self.hot.push((bar, Target::Nothing));
+        let pad = self.px(10.0);
+        let mut x = self.px(4.0);
+        let open = self.menu.as_ref().map(|m| (m.which, m.item));
+        let mut open_at = 0.0;
+        for (i, name) in MENUS.iter().enumerate() {
+            let layout = self.ui.label(name, TEXT, theme.text);
+            let area = Rect { x, y: self.px(3.0), w: layout.width() + 2.0 * pad, h: bar.h - self.px(6.0) };
+            let is_open = open.is_some_and(|(which, _)| which == i);
+            if is_open {
+                open_at = x;
+            }
+            if is_open || self.hover == Some(Target::Menu(i)) {
+                painter.rounded(area, self.px(4.0), theme.active);
+            }
+            painter.text(&layout, x + pad, (bar.h - layout.height()) / 2.0, theme.text);
+            self.hot.push((area, Target::Menu(i)));
+            x += area.w;
+        }
+        let Some((which, chosen)) = open else { return };
+
+        let items = self.items(which);
+        let (row, line) = (self.px(27.0), self.px(9.0));
+        let height_of = |item: &Item| if matches!(item, Item::Line) { line } else { row };
+        let edge = self.px(5.0);
+        let height = items.iter().map(height_of).sum::<f32>() + 2.0 * edge;
+        let area = Rect { x: open_at, y: bar.h, w: self.px(270.0), h: height };
+        let thick = self.px(1.0);
+        painter.shadow(area, self.px(8.0));
+        let outer = Rect {
+            x: area.x - thick,
+            y: area.y - thick,
+            w: area.w + 2.0 * thick,
+            h: area.h + 2.0 * thick,
+        };
+        painter.rounded(outer, self.px(7.0), theme.border);
+        painter.rounded(area, self.px(6.0), theme.background);
+        self.hot.push((area, Target::Nothing));
+
+        let mut y = area.y + edge;
+        for (i, item) in items.iter().enumerate() {
+            let place = Rect { x: area.x + edge, y, w: area.w - 2.0 * edge, h: height_of(item) };
+            y += place.h;
+            match item {
+                Item::Line => {
+                    let y = (place.y + place.h / 2.0).round();
+                    painter.fill(Rect { y, h: thick, ..place }, theme.border);
+                }
+                Item::Heading(text) => {
+                    self.label(painter, text, place.x + self.px(24.0), place, true);
+                }
+                Item::Entry { label, keys, checked, .. } => {
+                    if chosen == Some(i) {
+                        painter.rounded(place, self.px(4.0), theme.active);
+                    }
+                    if *checked {
+                        let (x, y) = (place.x + self.px(7.0), place.y + place.h / 2.0);
+                        let u = self.ui.scale;
+                        let tick = [(x, y), (x + 3.5 * u, y + 3.5 * u), (x + 10.0 * u, y - 4.0 * u)];
+                        painter.line(&tick, 1.5 * u, theme.text);
+                    }
+                    let keys = self.ui.label(keys, TEXT, theme.muted);
+                    let right = place.x + place.w - self.px(10.0) - keys.width();
+                    let left = place.x + self.px(24.0);
+                    let shown = self.fit(label, right - left - self.px(10.0));
+                    self.label(painter, &shown, left, place, false);
+                    painter.text(&keys, right, place.y + (place.h - keys.height()) / 2.0, theme.muted);
+                    self.hot.push((place, Target::Item(i)));
+                }
+            }
+        }
+    }
+
+    fn draw_tabs(&mut self, painter: &mut Painter) {
+        let theme = self.ui.theme;
+        let u = self.ui.scale;
+        let bar = Rect { x: 0.0, y: self.px(MENU_HEIGHT), w: self.width, h: self.px(TABS_HEIGHT) };
+        painter.fill(bar, theme.panel);
+        painter.fill(Rect { y: bar.y + bar.h - self.px(1.0), h: self.px(1.0), ..bar }, theme.border);
+        self.hot.push((bar, Target::Nothing));
+
+        let room = bar.w - self.px(6.0) - self.px(34.0);
+        let count = self.tabs.len() as f32;
+        let width = (room / count).clamp(self.px(90.0), self.px(200.0)).floor();
+        // When they do not all fit, scroll to keep the active one in view.
+        let skip = ((self.active as f32 + 1.0) * width - room).max(0.0);
+        let strip = Rect { x: self.px(6.0), w: room, ..bar };
+        painter.clip(strip, |painter| {
+            for i in 0..self.tabs.len() {
+                let x = strip.x + i as f32 * width - skip;
+                let area = Rect { x, y: bar.y + self.px(4.0), w: width - self.px(2.0), h: bar.h - self.px(4.0) };
+                if area.x + area.w <= strip.x || area.x >= strip.x + strip.w {
+                    continue;
+                }
+                let active = i == self.active;
+                let over = matches!(self.hover, Some(Target::Tab(t) | Target::CloseTab(t)) if t == i);
+                if active {
+                    painter.tab(area, self.px(6.0), theme.background, theme.border, self.px(1.0));
+                } else if over {
+                    let inner = Rect { h: area.h - self.px(4.0), ..area };
+                    painter.rounded(inner, self.px(5.0), theme.active);
+                }
+                let size = self.px(18.0);
+                let close = Rect {
+                    x: area.x + area.w - size - self.px(6.0),
+                    y: (area.y + (area.h - size) / 2.0).round(),
+                    w: size,
+                    h: size,
+                };
+                let name = self.tabs[i].file.name();
+                let shown = self.fit(&name, close.x - area.x - self.px(16.0));
+                self.label(painter, &shown, area.x + self.px(12.0), area, !active);
+                self.hot.push((area, Target::Tab(i)));
+                self.hot.push((close, Target::CloseTab(i)));
+                let (cx, cy) = (close.x + size / 2.0, close.y + size / 2.0);
+                let over_close = self.hover == Some(Target::CloseTab(i));
+                if over_close {
+                    painter.rounded(close, self.px(4.0), theme.border);
+                }
+                if self.tabs[i].editor.doc.is_dirty() && !over_close {
+                    let r = 3.5 * u;
+                    let dot = Rect { x: cx - r, y: cy - r, w: 2.0 * r, h: 2.0 * r };
+                    painter.rounded(dot, r, theme.text);
+                } else if active || over {
+                    cross(painter, cx, cy, 3.5 * u, u, theme);
+                }
+            }
+        });
+
+        let size = self.px(24.0);
+        let after = strip.x + (count * width).min(room);
+        let y = (bar.y + (bar.h - size) / 2.0 + self.px(1.0)).round();
+        let add = Rect { x: after + self.px(4.0), y, w: size, h: size };
+        if self.hover == Some(Target::NewTab) {
+            painter.rounded(add, self.px(4.0), theme.active);
+        }
+        let (cx, cy, r) = (add.x + size / 2.0, add.y + size / 2.0, 5.0 * u);
+        painter.line(&[(cx - r, cy), (cx + r, cy)], 1.3 * u, theme.text);
+        painter.line(&[(cx, cy - r), (cx, cy + r)], 1.3 * u, theme.text);
+        self.hot.push((add, Target::NewTab));
+    }
+
+    fn draw_find(&mut self, painter: &mut Painter) {
+        self.field_caret = None;
+        let Some(find) = &self.find else { return };
+        let theme = self.ui.theme;
+        let u = self.ui.scale;
+        let (query, replacement) = (find.query.clone(), find.replacement.clone());
+        let match_case = find.match_case;
+        let editor = &self.tabs[self.active].editor;
+        let count = editor.highlights.len();
+        let current = editor.highlights.iter().position(|m| *m == editor.selection());
+        let message = match (&find.message, current) {
+            (Some(message), _) => message.clone(),
+            _ if query.text().is_empty() => String::new(),
+            _ if count == 0 => "No matches".into(),
+            (None, Some(i)) => format!("{} of {count}", i + 1),
+            (None, None) => format!("{count} found"),
+        };
+
+        let y = self.px(MENU_HEIGHT) + self.px(TABS_HEIGHT);
+        let bar = Rect { x: 0.0, y, w: self.width, h: self.px(FIND_HEIGHT) };
+        painter.fill(bar, theme.background);
+        painter.fill(Rect { y: y + bar.h - self.px(1.0), h: self.px(1.0), ..bar }, theme.border);
+        self.hot.push((bar, Target::Nothing));
+
+        // Everything but the two fields has a fixed width.
+        let field_width = ((self.width - self.px(400.0)) / 2.0).clamp(self.px(90.0), self.px(240.0));
+        let h = self.px(28.0);
+        let place = |x: f32, w: f32| Rect { x, y: y + ((bar.h - h) / 2.0).round(), w, h };
+        let mut x = self.px(10.0);
+
+        self.draw_field(painter, &query, place(x, field_width), "Find", Target::FindField);
+        x += field_width + self.px(8.0);
+        self.label(painter, &message, x, place(x, 1.0), true);
+        x += self.px(78.0);
+        let small = self.px(26.0);
+        for (target, up) in [(Target::PreviousMatch, true), (Target::NextMatch, false)] {
+            let area = place(x, small);
+            self.button(painter, area, target, false);
+            let (cx, cy) = (area.x + small / 2.0, area.y + h / 2.0);
+            let d = if up { 2.5 * u } else { -2.5 * u };
+            let arrow = [(cx - 4.5 * u, cy + d), (cx, cy - d), (cx + 4.5 * u, cy + d)];
+            painter.line(&arrow, 1.4 * u, theme.text);
+            x += small + self.px(2.0);
+        }
+        let area = place(x, self.px(30.0));
+        self.button(painter, area, Target::MatchCase, match_case);
+        self.label(painter, "Aa", area.x + self.px(7.0), area, !match_case);
+        x += area.w + self.px(14.0);
+
+        self.draw_field(painter, &replacement, place(x, field_width), "Replace with", Target::ReplaceField);
+        x += field_width + self.px(8.0);
+        for (name, w, target) in
+            [("Replace", 64.0, Target::ReplaceOne), ("All", 36.0, Target::ReplaceAll)]
+        {
+            let area = place(x, self.px(w));
+            painter.rounded(area, self.px(4.0), theme.panel);
+            self.button(painter, area, target, false);
+            self.label(painter, name, area.x + self.px(9.0), area, false);
+            x += area.w + self.px(4.0);
+        }
+        let area = place(self.width - small - self.px(10.0), small);
+        self.button(painter, area, Target::CloseFind, false);
+        cross(painter, area.x + small / 2.0, area.y + h / 2.0, 4.5 * u, u, theme);
+    }
+
+    fn button(&mut self, painter: &mut Painter, area: Rect, target: Target, on: bool) {
+        if on || self.hover == Some(target) {
+            painter.rounded(area, self.px(4.0), self.ui.theme.active);
+        }
+        self.hot.push((area, target));
+    }
+
+    fn draw_field(&mut self, painter: &mut Painter, field: &Field, area: Rect, hint: &str, target: Target) {
+        let theme = self.ui.theme;
+        let focused = match self.focus {
+            Focus::Page => false,
+            Focus::Find => target == Target::FindField,
+            Focus::Replace => target == Target::ReplaceField,
+        };
+        let thick = self.px(1.0);
+        painter.rounded(area, self.px(5.0), if focused { theme.link } else { theme.border });
+        let inner = Rect {
+            x: area.x + thick,
+            y: area.y + thick,
+            w: area.w - 2.0 * thick,
+            h: area.h - 2.0 * thick,
+        };
+        painter.rounded(inner, self.px(4.0), theme.background);
+        self.hot.push((area, target));
+
+        let left = area.x + self.px(8.0);
+        if field.text().is_empty() {
+            self.label(painter, hint, left, area, true);
+        }
+        let layout = self.ui.label(field.text(), TEXT, theme.text);
+        let (start, end, caret) = field.measure(&layout);
+        let h = self.px(18.0);
+        let y = (area.y + (area.h - h) / 2.0).round();
+        painter.clip(inner, |painter| {
+            if focused {
+                painter.fill(Rect { x: left + start, y, w: end - start, h }, theme.selection);
+            }
+            let y = area.y + (area.h - layout.height()) / 2.0;
+            painter.text(&layout, left, y.round(), theme.text);
+        });
+        if focused {
+            let x = (left + caret).min(area.x + area.w - self.px(4.0)).round();
+            self.field_caret = Some(Rect { x, y, w: self.px(1.0).max(1.0), h });
+        }
+    }
+
+    fn draw_status(&mut self, painter: &mut Painter) {
+        let h = self.px(STATUS_HEIGHT);
+        let bar = Rect { x: 0.0, y: self.height - h, w: self.width, h };
+        painter.fill(bar, self.ui.theme.panel);
+        self.hot.push((bar, Target::Nothing));
+        let tab = &mut self.tabs[self.active];
+        let revision = tab.editor.doc.revision();
+        if tab.words.0 != revision {
+            tab.words = (revision, tab.editor.text().split_ascii_whitespace().count());
+        }
+        let words = tab.words.1;
+        let mode = if tab.editor.engine.source_mode { "Source" } else { "Live" };
+        let folder = tab.file.path.as_ref().and_then(|p| p.parent());
+        let folder = folder.map_or("Not saved yet".into(), |p| p.display().to_string());
+        let info = format!("{words} words     {mode}");
+        let muted = self.ui.theme.muted;
+        let info = self.ui.label(&info, TEXT, muted);
+        let right = self.width - info.width() - self.px(12.0);
+        painter.text(&info, right, bar.y + (h - info.height()) / 2.0, muted);
+        let shown = self.fit(&folder, right - self.px(32.0));
+        self.label(painter, &shown, self.px(12.0), bar, true);
+    }
+}
+
+fn cross(painter: &mut Painter, x: f32, y: f32, r: f32, scale: f32, theme: Theme) {
+    painter.line(&[(x - r, y - r), (x + r, y + r)], 1.2 * scale, theme.text);
+    painter.line(&[(x - r, y + r), (x + r, y - r)], 1.2 * scale, theme.text);
+}
+
+fn theme_for(settings: &Settings) -> Theme {
+    if settings.dark { theme::DARK } else { theme::LIGHT }
+}
+
+/// Windows ignores case in paths.
+fn same_path(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+}

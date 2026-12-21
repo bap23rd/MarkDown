@@ -1,0 +1,73 @@
+//! What is remembered between runs: the theme and recent files.
+//!
+//! A plain text file, one `name=value` per line. Unknown lines are ignored and
+//! a missing or unwritable file is not an error: nothing here is worth
+//! interrupting anyone for.
+
+use std::path::{Path, PathBuf};
+
+const RECENT: usize = 8;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Settings {
+    pub dark: bool,
+    /// Most recent first.
+    pub recent: Vec<PathBuf>,
+    /// `None` keeps settings in memory only.
+    file: Option<PathBuf>,
+}
+
+impl Settings {
+    /// `MARKDOWN_SETTINGS` names another file, for testing.
+    pub fn default_file() -> Option<PathBuf> {
+        let other = std::env::var_os("MARKDOWN_SETTINGS").map(PathBuf::from);
+        other.or_else(|| {
+            let folder = PathBuf::from(std::env::var_os("APPDATA")?);
+            Some(folder.join("MarkDown").join("settings.txt"))
+        })
+    }
+
+    pub fn load(file: Option<PathBuf>) -> Self {
+        let mut settings = Self { file, ..Self::default() };
+        let text = settings.file.as_ref().and_then(|f| std::fs::read_to_string(f).ok());
+        for line in text.iter().flat_map(|t| t.lines()) {
+            match line.split_once('=') {
+                Some(("dark", value)) => settings.dark = value == "yes",
+                Some(("recent", path)) if settings.recent.len() < RECENT => {
+                    settings.recent.push(path.into());
+                }
+                _ => {}
+            }
+        }
+        settings
+    }
+
+    pub fn save(&self) {
+        let Some(file) = &self.file else { return };
+        let mut text = format!("dark={}\n", if self.dark { "yes" } else { "no" });
+        for path in &self.recent {
+            text += &format!("recent={}\n", path.display());
+        }
+        if let Some(folder) = file.parent() {
+            let _ = std::fs::create_dir_all(folder);
+        }
+        let _ = std::fs::write(file, text);
+    }
+
+    pub fn remember(&mut self, path: &Path) {
+        self.recent.retain(|p| p != path);
+        self.recent.insert(0, path.to_owned());
+        self.recent.truncate(RECENT);
+        self.save();
+    }
+
+    pub fn forget(&mut self, path: &Path) {
+        self.recent.retain(|p| p != path);
+        self.save();
+    }
+
+    pub fn clear_recent(&mut self) {
+        self.recent.clear();
+        self.save();
+    }
+}

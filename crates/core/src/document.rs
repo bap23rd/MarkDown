@@ -61,6 +61,26 @@ struct Entry {
     reverses: Option<usize>,
 }
 
+/// The stretch of text that differs since someone last looked: what was
+/// `start..old_end` is now `start..new_end`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub start: usize,
+    pub old_end: usize,
+    pub new_end: usize,
+}
+
+impl Change {
+    fn then(self, edit: &Edit) -> Self {
+        let past = edit.range.end.saturating_sub(self.new_end);
+        Self {
+            start: self.start.min(edit.range.start),
+            old_end: self.old_end + past,
+            new_end: self.new_end + past - edit.range.len() + edit.insert.len(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Document {
     text: String,
@@ -70,6 +90,7 @@ pub struct Document {
     sealed: bool,
     revision: u64,
     saved_revision: u64,
+    change: Option<Change>,
 }
 
 impl Document {
@@ -93,6 +114,11 @@ impl Document {
     pub fn mark_saved(&mut self) {
         self.saved_revision = self.revision;
         self.sealed = true;
+    }
+
+    /// Everything that changed since the last call, as one stretch.
+    pub fn take_change(&mut self) -> Option<Change> {
+        self.change.take()
     }
 
     /// Start a new undo step at the next edit (after a cursor move, say).
@@ -173,6 +199,9 @@ impl Document {
         let removed = self.text[edit.range.clone()].to_owned();
         self.text.replace_range(edit.range.clone(), &edit.insert);
         self.revision += 1;
+        let start = edit.range.start;
+        let untouched = Change { start, old_end: start, new_end: start };
+        self.change = Some(self.change.unwrap_or(untouched).then(&edit));
         self.log.push(Entry { author, kind, group, edit, removed, spent: false, reverses });
     }
 

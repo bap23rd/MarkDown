@@ -6,24 +6,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use markdown::editor::{Editor, Move};
-use markdown::file::File;
-use markdown::images::Images;
-use markdown::layout::{Engine, Rect};
-use markdown::paint::{Painter, STATUS_HEIGHT, Status, scroll_thumb};
+use markdown::paint::Painter;
+use markdown::settings::Settings;
+use markdown::shell::{Command, Outcome, Shell};
 use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{CursorIcon, Window, WindowId};
+use winit::keyboard::ModifiersState;
+use winit::window::{CursorIcon, Theme, Window, WindowId};
 
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const BLINK: Duration = Duration::from_millis(530);
-const DOUBLE_CLICK: Duration = Duration::from_millis(450);
 
 fn main() {
     let started = Instant::now();
@@ -31,7 +28,7 @@ fn main() {
     let mut app = App {
         started,
         proxy: event_loop.create_proxy(),
-        open_first: std::env::args_os().nth(1).map(PathBuf::from),
+        open_first: std::env::args_os().skip(1).map(PathBuf::from).collect(),
         timing: std::env::var_os("MARKDOWN_TIMING").is_some(),
         window: None,
     };
@@ -41,7 +38,7 @@ fn main() {
 struct App {
     started: Instant,
     proxy: EventLoopProxy<()>,
-    open_first: Option<PathBuf>,
+    open_first: Vec<PathBuf>,
     /// Print how long things take, when `MARKDOWN_TIMING` is set.
     timing: bool,
     window: Option<Main>,
@@ -52,23 +49,14 @@ struct Main {
     surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
     window: Arc<Window>,
     painter: Painter,
-    editor: Editor,
-    file: File,
+    shell: Shell,
     clipboard: Option<arboard::Clipboard>,
     modifiers: ModifiersState,
-    mouse: (f32, f32),
-    clicks: u8,
-    last_click: Instant,
-    /// Offset of the mouse within the scroll bar's thumb while dragging it.
-    scroll_grab: Option<f32>,
-    /// Text being composed by an input method, not yet part of the document.
-    composing: String,
     /// The page needs drawing again, not just the cursor.
     stale: bool,
     blink_on: bool,
     next_blink: Instant,
     focused: bool,
-    words: (u64, usize),
     input_at: Option<Instant>,
     edited_at: Instant,
     timing: bool,
@@ -83,7 +71,7 @@ impl ApplicationHandler<()> for App {
         let attributes = Window::default_attributes()
             .with_title("MarkDown")
             .with_inner_size(LogicalSize::new(1100.0, 750.0))
-            .with_min_inner_size(LogicalSize::new(360.0, 240.0))
+            .with_min_inner_size(LogicalSize::new(640.0, 360.0))
             .with_visible(false);
         let window = Arc::new(event_loop.create_window(attributes).expect("a window"));
         window.set_ime_allowed(true);
@@ -92,33 +80,27 @@ impl ApplicationHandler<()> for App {
         let surface = softbuffer::Surface::new(&context, window.clone()).expect("a surface");
 
         let proxy = self.proxy.clone();
-        let images = Images::new(Arc::new(move || {
+        let wake = Arc::new(move || {
             let _ = proxy.send_event(());
-        }));
-        let engine = Engine::new(window.scale_factor() as f32);
+        });
+        let settings = Settings::load(Settings::default_file());
+        window.set_theme(Some(window_theme(settings.dark)));
         let mut main = Main {
             surface,
             painter: Painter::new(1, 1),
-            editor: Editor::new(String::new(), engine, images),
-            file: File::default(),
+            shell: Shell::new(window.scale_factor() as f32, settings, wake),
             clipboard: None,
             modifiers: ModifiersState::empty(),
-            mouse: (0.0, 0.0),
-            clicks: 0,
-            last_click: self.started,
-            scroll_grab: None,
-            composing: String::new(),
             stale: true,
             blink_on: true,
             next_blink: Instant::now() + BLINK,
             focused: true,
-            words: (u64::MAX, 0),
             input_at: None,
             edited_at: self.started,
             timing: self.timing,
             window,
         };
-        if let Some(path) = self.open_first.take() {
+        for path in self.open_first.drain(..) {
             main.open(&path);
         }
         main.resize(main.window.inner_size());
@@ -154,7 +136,7 @@ impl ApplicationHandler<()> for App {
         let Some(main) = &mut self.window else { return };
         match event {
             WindowEvent::CloseRequested => {
-                if main.may_discard() {
+                if main.may_close_all() {
                     event_loop.exit();
                 }
             }
@@ -163,7 +145,7 @@ impl ApplicationHandler<()> for App {
                 main.present();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                main.editor.set_scale(scale_factor as f32);
+                main.shell.set_scale(scale_factor as f32);
                 main.refresh();
             }
             WindowEvent::RedrawRequested => main.present(),
@@ -174,9 +156,7 @@ impl ApplicationHandler<()> for App {
                 main.window.request_redraw();
             }
             WindowEvent::DroppedFile(path) => {
-                if main.may_discard() {
-                    main.open(&path);
-                }
+                main.open(&path);
             }
             WindowEvent::ModifiersChanged(modifiers) => main.modifiers = modifiers.state(),
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. }
@@ -189,30 +169,34 @@ impl ApplicationHandler<()> for App {
                     main.input_at = None; // Nothing to draw, so nothing to time.
                 }
             }
-            WindowEvent::Ime(Ime::Preedit(text, _)) => {
-                main.composing = text;
-                main.refresh();
-            }
             WindowEvent::Ime(Ime::Commit(text)) => {
-                main.composing.clear();
-                main.editor.insert(&text);
+                main.shell.insert(&text);
                 main.refresh();
             }
             WindowEvent::CursorMoved { position, .. } => {
-                main.mouse_moved(position.x as f32, position.y as f32)
+                let outcome = main.shell.mouse_moved(position.x as f32, position.y as f32);
+                main.act(outcome);
+                let text = main.shell.over_text();
+                main.window.set_cursor(if text { CursorIcon::Text } else { CursorIcon::Default });
             }
-            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => match state {
-                ElementState::Pressed => main.mouse_down(),
-                ElementState::Released => main.mouse_up(),
-            },
+            WindowEvent::MouseInput { state, button, .. } => {
+                let outcome = match (button, state) {
+                    (MouseButton::Left, ElementState::Pressed) => {
+                        main.shell.mouse_down(main.modifiers.shift_key())
+                    }
+                    (MouseButton::Left, ElementState::Released) => main.shell.mouse_up(),
+                    (MouseButton::Middle, ElementState::Pressed) => main.shell.middle_down(),
+                    _ => Outcome::Ignored,
+                };
+                main.act(outcome);
+            }
             WindowEvent::MouseWheel { delta, .. } => {
-                let lines = 3.0 * main.editor.engine.line_height();
+                let lines = 3.0 * main.shell.editor().engine.line_height();
                 let amount = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y * lines,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32,
                 };
-                main.input_at = Some(Instant::now());
-                main.editor.scroll_by(-amount);
+                main.shell.scroll(-amount);
                 main.stale = true;
                 main.window.request_redraw();
             }
@@ -230,8 +214,7 @@ impl Main {
         };
         self.surface.resize(w, h).expect("resize");
         self.painter = Painter::new(size.width, size.height);
-        let bar = STATUS_HEIGHT * self.editor.engine.scale;
-        self.editor.resize(size.width as f32, size.height as f32 - bar);
+        self.shell.resize(size.width as f32, size.height as f32);
         self.stale = true;
     }
 
@@ -251,21 +234,15 @@ impl Main {
         let begun = Instant::now();
         if self.stale {
             self.stale = false;
-            let words = self.word_count();
-            let dirty = if self.editor.doc.is_dirty() { " •" } else { "" };
-            let left = format!("{}{dirty}", self.file.name());
-            let mode = if self.editor.engine.source_mode { "Source" } else { "Live" };
-            let right = format!("{words} words     {mode}");
-            self.painter.draw(&mut self.editor, Status { left: &left, right: &right });
-            let title = format!("{left} - MarkDown");
+            self.shell.draw(&mut self.painter);
+            let title = self.shell.title();
             if self.window.title() != title {
                 self.window.set_title(&title);
             }
             self.place_ime();
         }
         let drawn = Instant::now();
-        let caret = (self.blink_on && self.focused && self.editor.selection().is_empty())
-            .then(|| self.caret());
+        let caret = self.shell.caret().filter(|_| self.blink_on && self.focused);
 
         let width = usize::from(self.painter.pixmap.width());
         let mut buffer = self.surface.buffer_mut().expect("a buffer");
@@ -273,13 +250,14 @@ impl Main {
             *to = u32::from(from.r) << 16 | u32::from(from.g) << 8 | u32::from(from.b);
         }
         if let Some(caret) = caret {
-            let c = self.editor.engine.theme.text;
+            let c = self.shell.editor().engine.theme.text;
             let color = u32::from(c.r) << 16 | u32::from(c.g) << 8 | u32::from(c.b);
-            let bottom = self.editor.height.min(caret.y + caret.h).max(0.0) as usize;
-            for y in caret.y.max(0.0) as usize..bottom {
+            for y in caret.y as usize..(caret.y + caret.h) as usize {
                 let start = y * width + (caret.x.max(0.0) as usize).min(width);
                 let end = (start + caret.w as usize).min((y + 1) * width);
-                buffer[start..end].fill(color);
+                if let Some(line) = buffer.get_mut(start..end) {
+                    line.fill(color);
+                }
             }
         }
         self.window.pre_present_notify();
@@ -298,164 +276,73 @@ impl Main {
         }
     }
 
-    /// The cursor, in window pixels.
-    fn caret(&mut self) -> Rect {
-        let place = self.editor.cursor_rect();
-        let w = (1.4 * self.editor.engine.scale).round().max(1.0);
-        Rect { x: place.x.round(), y: (place.y - self.editor.scroll).round(), w, h: place.h }
-    }
-
     /// Tell Windows where to put the input method's own window.
     fn place_ime(&mut self) {
-        let caret = self.caret();
-        self.window.set_ime_cursor_area(
-            PhysicalPosition::new(caret.x, caret.y),
-            PhysicalSize::new(caret.w, caret.h),
-        );
-    }
-
-    fn word_count(&mut self) -> usize {
-        let revision = self.editor.doc.revision();
-        if self.words.0 != revision {
-            self.words = (revision, self.editor.text().split_ascii_whitespace().count());
+        if let Some(caret) = self.shell.caret() {
+            self.window.set_ime_cursor_area(
+                PhysicalPosition::new(caret.x, caret.y),
+                PhysicalSize::new(caret.w, caret.h),
+            );
         }
-        self.words.1
     }
 
-    // ---- Keyboard ----------------------------------------------------------
+    // ---- Doing things ------------------------------------------------------
 
     fn key(&mut self, event: KeyEvent) {
-        let (ctrl, shift) = (self.modifiers.control_key(), self.modifiers.shift_key());
-        // AltGr arrives as Ctrl+Alt and types characters.
-        let command = ctrl && !self.modifiers.alt_key();
-        let editor = &mut self.editor;
-        match &event.logical_key {
-            Key::Named(named) => match named {
-                NamedKey::ArrowLeft if ctrl => editor.go(Move::WordLeft, shift),
-                NamedKey::ArrowRight if ctrl => editor.go(Move::WordRight, shift),
-                NamedKey::ArrowLeft => editor.go(Move::Left, shift),
-                NamedKey::ArrowRight => editor.go(Move::Right, shift),
-                NamedKey::ArrowUp => editor.go(Move::Up, shift),
-                NamedKey::ArrowDown => editor.go(Move::Down, shift),
-                NamedKey::PageUp => editor.go(Move::PageUp, shift),
-                NamedKey::PageDown => editor.go(Move::PageDown, shift),
-                NamedKey::Home if ctrl => editor.go(Move::DocStart, shift),
-                NamedKey::End if ctrl => editor.go(Move::DocEnd, shift),
-                NamedKey::Home => editor.go(Move::LineStart, shift),
-                NamedKey::End => editor.go(Move::LineEnd, shift),
-                NamedKey::Backspace if ctrl => editor.delete(Move::WordLeft),
-                NamedKey::Delete if ctrl => editor.delete(Move::WordRight),
-                NamedKey::Backspace => editor.delete(Move::Left),
-                NamedKey::Delete => editor.delete(Move::Right),
-                NamedKey::Enter if shift => editor.line_break(),
-                NamedKey::Enter => editor.enter(),
-                NamedKey::Tab if !ctrl => editor.tab(shift),
-                NamedKey::Space if !ctrl => editor.insert(" "),
-                _ => return,
-            },
-            Key::Character(c) if command => match c.to_lowercase().as_str() {
-                "a" => editor.select_all(),
-                "b" => editor.toggle_mark("**"),
-                "i" => editor.toggle_mark("*"),
-                "z" if shift => editor.redo(),
-                "z" => editor.undo(),
-                "y" => editor.redo(),
-                "/" => editor.toggle_source(),
-                "c" => return self.copy(),
-                "x" => {
-                    self.copy();
-                    if !self.editor.selection().is_empty() {
-                        self.editor.delete(Move::Left);
-                    }
-                }
-                "v" => self.paste(),
-                "s" => {
-                    self.save(shift);
-                }
-                "o" => {
-                    if self.may_discard()
-                        && let Some(path) = dialog(&self.window).pick_file()
-                    {
-                        self.open(&path);
-                    }
-                }
-                _ => return,
-            },
-            _ => match &event.text {
-                Some(text) if !text.chars().any(char::is_control) => editor.insert(text),
-                _ => return,
-            },
+        let text = event.text.as_deref();
+        let outcome = self.shell.key(&event.logical_key, text, self.modifiers);
+        self.act(outcome);
+    }
+
+    fn act(&mut self, outcome: Outcome) {
+        match outcome {
+            Outcome::Ignored => return,
+            Outcome::Done => {}
+            Outcome::Ask(command) => self.run(command),
+        }
+        let theme = window_theme(self.shell.settings.dark);
+        if self.window.theme() != Some(theme) {
+            self.window.set_theme(Some(theme));
         }
         self.refresh();
     }
 
-    // ---- Mouse -------------------------------------------------------------
-
-    fn mouse_down(&mut self) {
-        let (x, y) = self.mouse;
-        if y >= self.editor.height {
-            return;
-        }
-        let width = self.editor.width;
-        if let Some(thumb) = scroll_thumb(&mut self.editor, width)
-            && x >= thumb.x - 4.0
-        {
-            let inside = y >= thumb.y && y < thumb.y + thumb.h;
-            self.scroll_grab = Some(if inside { y - thumb.y } else { thumb.h / 2.0 });
-            return self.drag_scroll(y);
-        }
-        let again = self.last_click.elapsed() < DOUBLE_CLICK;
-        self.clicks = if again { self.clicks % 3 + 1 } else { 1 };
-        self.last_click = Instant::now();
-        self.editor.doc.seal();
-        match self.clicks {
-            1 => {
-                self.editor.point(x, y, self.modifiers.shift_key());
-                self.editor.dragging = true;
+    fn run(&mut self, command: Command) {
+        match command {
+            Command::Open => {
+                let paths = dialog(&self.window).pick_files().unwrap_or_default();
+                paths.iter().for_each(|path| self.open(path));
             }
-            2 => self.editor.select_word_at(x, y),
-            _ => self.editor.select_row_at(x, y),
-        }
-        self.refresh();
-    }
-
-    fn mouse_moved(&mut self, x: f32, y: f32) {
-        // Moving to a new spot is not a double click.
-        if (x - self.mouse.0).abs() + (y - self.mouse.1).abs() > 4.0 {
-            self.clicks = 0;
-        }
-        self.mouse = (x, y);
-        if self.scroll_grab.is_some() {
-            self.drag_scroll(y);
-        } else if self.editor.dragging {
-            self.editor.point(x, y, true);
-            if y < 0.0 || y > self.editor.height {
-                self.editor.scroll_by(if y < 0.0 { y } else { y - self.editor.height });
+            Command::OpenRecent(i) => {
+                if let Some(path) = self.shell.settings.recent.get(i).cloned() {
+                    self.open(&path);
+                }
             }
-            self.refresh();
+            Command::Save => {
+                self.save(false);
+            }
+            Command::SaveAs => {
+                self.save(true);
+            }
+            Command::CloseTab(i) => {
+                if self.may_close(i) {
+                    self.shell.close_tab(i);
+                }
+            }
+            Command::Copy => self.copy(),
+            Command::Cut => {
+                self.copy();
+                self.shell.cut();
+            }
+            Command::Paste => {
+                if let Some(Ok(text)) = self.clipboard().map(|c| c.get_text()) {
+                    self.shell.paste(&text);
+                }
+            }
+            // The shell does the rest itself.
+            _ => {}
         }
     }
-
-    fn mouse_up(&mut self) {
-        self.scroll_grab = None;
-        if self.editor.dragging {
-            self.editor.dragging = false;
-            self.refresh();
-        }
-    }
-
-    fn drag_scroll(&mut self, y: f32) {
-        let (width, view) = (self.editor.width, self.editor.height);
-        if let (Some(grab), Some(thumb)) = (self.scroll_grab, scroll_thumb(&mut self.editor, width)) {
-            let share = (y - grab) / (view - thumb.h).max(1.0);
-            let target = share * (self.editor.content_height() - view);
-            self.editor.scroll_by(target - self.editor.scroll);
-            self.stale = true;
-            self.window.request_redraw();
-        }
-    }
-
-    // ---- Clipboard and files -----------------------------------------------
 
     fn clipboard(&mut self) -> Option<&mut arboard::Clipboard> {
         if self.clipboard.is_none() {
@@ -465,7 +352,7 @@ impl Main {
     }
 
     fn copy(&mut self) {
-        let text = self.editor.selected_text().to_owned();
+        let text = self.shell.copied();
         if !text.is_empty()
             && let Some(clipboard) = self.clipboard()
         {
@@ -473,41 +360,22 @@ impl Main {
         }
     }
 
-    fn paste(&mut self) {
-        if let Some(Ok(text)) = self.clipboard().map(|c| c.get_text()) {
-            self.editor.paste(&text);
-        }
-    }
-
     fn open(&mut self, path: &Path) {
-        match File::open(path) {
-            Ok((file, text)) => {
-                self.editor.open(text, Some(path));
-                self.file = file;
-            }
-            Err(error) => self.report("Could not open", path, &error),
+        if let Err(error) = self.shell.open(path) {
+            self.report("Could not open", path, &error);
         }
         self.refresh();
     }
 
-    /// Returns whether the document is now safely on disk.
+    /// Returns whether the active document is now safely on disk.
     fn save(&mut self, choose: bool) -> bool {
-        let known = self.file.path.clone().filter(|_| !choose);
-        let target = known.or_else(|| {
-            let name = if self.file.path.is_some() { self.file.name() } else { "Untitled.md".into() };
-            dialog(&self.window).set_file_name(name).save_file()
-        });
+        let file = &self.shell.tab().file;
+        let known = file.path.clone().filter(|_| !choose);
+        let name = if file.path.is_some() { file.name() } else { "Untitled.md".into() };
+        let target = known.or_else(|| dialog(&self.window).set_file_name(name).save_file());
         let Some(path) = target else { return false };
-        match self.file.save(&path, self.editor.text()) {
-            Ok(()) => {
-                self.editor.doc.mark_saved();
-                if self.file.path.as_ref() != Some(&path) {
-                    self.editor.images.set_document(Some(&path));
-                    self.file.path = Some(path);
-                }
-                self.refresh();
-                true
-            }
+        match self.shell.save(path.clone()) {
+            Ok(()) => true,
             Err(error) => {
                 self.report("Could not save", &path, &error);
                 false
@@ -516,15 +384,19 @@ impl Main {
     }
 
     /// Ask about unsaved work before anything that would lose it.
-    fn may_discard(&mut self) -> bool {
-        if !self.editor.doc.is_dirty() {
+    fn may_close(&mut self, tab: usize) -> bool {
+        if !self.shell.tabs[tab].editor.doc.is_dirty() {
             return true;
         }
+        // Show what is being asked about.
+        self.shell.show_tab(tab);
+        self.stale = true;
+        self.present();
         let answer = MessageDialog::new()
             .set_parent(&self.window)
             .set_level(MessageLevel::Warning)
             .set_title("MarkDown")
-            .set_description(format!("Save changes to {}?", self.file.name()))
+            .set_description(format!("Save changes to {}?", self.shell.tab().file.name()))
             .set_buttons(MessageButtons::YesNoCancel)
             .show();
         match answer {
@@ -532,6 +404,12 @@ impl Main {
             MessageDialogResult::No => true,
             _ => false,
         }
+    }
+
+    fn may_close_all(&mut self) -> bool {
+        let all = (0..self.shell.tabs.len()).all(|tab| self.may_close(tab));
+        self.refresh();
+        all
     }
 
     fn report(&self, what: &str, path: &Path, error: &std::io::Error) {
@@ -542,6 +420,10 @@ impl Main {
             .set_description(format!("{what} {}\n\n{error}", path.display()))
             .show();
     }
+}
+
+fn window_theme(dark: bool) -> Theme {
+    if dark { Theme::Dark } else { Theme::Light }
 }
 
 fn dialog(window: &Arc<Window>) -> rfd::FileDialog {

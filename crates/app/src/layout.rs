@@ -102,6 +102,9 @@ pub struct Engine {
     pub source_mode: bool,
 }
 
+/// An image with its size on screen.
+type Placed = (Image, (f32, f32));
+
 struct Flow<'a> {
     kind: &'a RowKind,
     width: f32,
@@ -117,6 +120,17 @@ impl Engine {
             context: LayoutContext::new(),
             scale,
             theme: theme::LIGHT,
+            source_mode: false,
+        }
+    }
+
+    /// One for another document, without looking for fonts again.
+    pub fn another(&self) -> Self {
+        Self {
+            fonts: self.fonts.clone(),
+            context: LayoutContext::new(),
+            scale: self.scale,
+            theme: self.theme,
             source_mode: false,
         }
     }
@@ -447,7 +461,7 @@ impl Engine {
         header: bool,
         width: f32,
         images: &mut Images,
-    ) -> (Layout<Ink>, Vec<(Image, (f32, f32))>) {
+    ) -> (Layout<Ink>, Vec<Placed>) {
         let s = self.scale;
         let mono = self.source_mode || matches!(kind, RowKind::Code { .. } | RowKind::Raw);
         let size = match kind {
@@ -477,7 +491,8 @@ impl Engine {
             builder.push_default(FontWeight::SEMI_BOLD);
         }
         for (range, style) in &shown.styles {
-            apply(&mut builder, range.clone(), *style, theme, size * s, mono);
+            let style = Style { spacing: style.spacing * s, ..*style };
+            apply(&mut builder, range.clone(), style, theme, size * s, mono);
         }
         for (id, ((at, image), (_, (w, h)))) in shown.images.iter().zip(&placed).enumerate() {
             let id = id as u64;
@@ -548,7 +563,7 @@ fn apply(
         ink.color = theme.link;
     }
     if let Some([r, g, b]) = style.color {
-        ink.color = Color::rgb(r, g, b);
+        ink.color = theme.readable(Color::rgb(r, g, b));
     }
     if style.syntax {
         ink.color = theme.muted;

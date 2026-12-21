@@ -16,14 +16,6 @@ pub struct Painter {
     pub pixmap: Pixmap,
 }
 
-/// Height of the bar along the bottom, before scaling.
-pub const STATUS_HEIGHT: f32 = 26.0;
-
-pub struct Status<'a> {
-    pub left: &'a str,
-    pub right: &'a str,
-}
-
 impl Painter {
     pub fn new(width: u32, height: u32) -> Self {
         let clamp = |n: u32| n.clamp(1, u32::from(u16::MAX)) as u16;
@@ -35,41 +27,47 @@ impl Painter {
         }
     }
 
-    /// Draw everything except the blinking cursor, which the window adds so
-    /// that a blink does not mean drawing the page again.
-    pub fn draw(&mut self, editor: &mut Editor, status: Status<'_>) {
-        let theme = editor.engine.theme;
-        let scale = editor.engine.scale;
-        let (width, height) = (f32::from(self.pixmap.width()), f32::from(self.pixmap.height()));
+    pub fn begin(&mut self, background: Color) {
         self.context.reset();
-        self.fill(Rect { x: 0.0, y: 0.0, w: width, h: height }, theme.background);
+        let (w, h) = (f32::from(self.pixmap.width()), f32::from(self.pixmap.height()));
+        self.fill(Rect { x: 0.0, y: 0.0, w, h }, background);
+    }
 
-        let left = editor.column_left();
-        let visible = editor.visible();
-        // A floating image can hang below its own row, so draw those too.
-        for i in visible.start.saturating_sub(12)..visible.end {
-            self.row(editor, i, left, theme);
-        }
-        self.scrollbar(editor, width, theme);
-
-        let bar = (STATUS_HEIGHT * scale).round();
-        self.fill(Rect { x: 0.0, y: height - bar, w: width, h: bar }, theme.panel);
-        let name = editor.engine.label(status.left, 12.0, theme.text);
-        let info = editor.engine.label(status.right, 12.0, theme.muted);
-        let y = height - bar + (bar - name.height()) / 2.0;
-        self.text(&name, 12.0 * scale, y, theme.text);
-        self.text(&info, width - info.width() - 12.0 * scale, y, theme.muted);
-
+    pub fn finish(&mut self) {
         self.context.flush();
         self.context.render(&mut self.pixmap, &mut self.resources);
     }
 
-    fn row(&mut self, editor: &mut Editor, i: usize, left: f32, theme: Theme) {
+    /// Draw a document into part of the window.
+    pub fn page(&mut self, editor: &mut Editor, place: Rect) {
+        let theme = editor.engine.theme;
+        let visible = editor.visible();
+        self.context.push_clip_rect(&area(place));
+        // A floating image can hang below its own row, so draw those too.
+        for i in visible.start.saturating_sub(12)..visible.end {
+            self.row(editor, i, place, theme);
+        }
+        if let Some(thumb) = scroll_thumb(editor, place.w) {
+            let thumb = Rect { x: place.x + thumb.x, y: place.y + thumb.y, ..thumb };
+            self.rounded(thumb, thumb.w / 2.0, theme.border);
+        }
+        self.context.pop_clip();
+    }
+
+    fn row(&mut self, editor: &mut Editor, i: usize, place: Rect, theme: Theme) {
         let s = editor.engine.scale;
         let line = editor.engine.line_height();
-        let column = editor.width - 2.0 * left;
+        let column = editor.width - 2.0 * editor.column_left();
+        let left = place.x + editor.column_left();
         let selection = editor.selection();
         let Some((row, layout, top)) = editor.drawn(i) else { return };
+        let top = place.y + top;
+        let matches = {
+            let all = &editor.highlights;
+            let first = all.partition_point(|m| m.end <= row.range.start);
+            let last = all.partition_point(|m| m.start < row.range.end);
+            &all[first..last.max(first)]
+        };
         let marker = row.marker.clone();
         let indent = left + layout.indent;
 
@@ -77,22 +75,26 @@ impl Painter {
         let mut wanted = vec![];
         for text_box in &layout.boxes {
             let (x, y) = (left + text_box.x, top + text_box.y);
-            if !selection.is_empty() {
-                let row_start = row.range.start;
+            let bands = matches.iter().map(|m| (m, theme.found));
+            for (range, color) in bands.chain([(&selection, theme.selection)]) {
                 let place = |p: usize| {
-                    let relative = p.saturating_sub(row_start).clamp(text_box.range.start, text_box.range.end);
+                    let (start, end) = (text_box.range.start, text_box.range.end);
+                    let relative = p.saturating_sub(row.range.start).clamp(start, end);
                     let shown = text_box.shown.to_shown(layout.base + relative);
                     Cursor::from_byte_index(&text_box.layout, shown, Affinity::Downstream)
                 };
-                let selected = Selection::new(place(selection.start), place(selection.end));
-                for (area, _) in selected.geometry(&text_box.layout) {
+                let (from, to) = (place(range.start), place(range.end));
+                if from.index() == to.index() {
+                    continue;
+                }
+                for (area, _) in Selection::new(from, to).geometry(&text_box.layout) {
                     let rect = Rect {
                         x: x + area.x0 as f32,
                         y: y + area.y0 as f32,
                         w: (area.x1 - area.x0) as f32,
                         h: (area.y1 - area.y0) as f32,
                     };
-                    self.fill(rect, theme.selection);
+                    self.fill(rect, color);
                 }
             }
             self.text(&text_box.layout, x, y, theme.text);
@@ -103,7 +105,7 @@ impl Painter {
         }
 
         for (rect, picture) in wanted {
-            let on_screen = rect.y < editor.height && rect.y + rect.h > 0.0;
+            let on_screen = rect.y < place.y + place.h && rect.y + rect.h > place.y;
             if !on_screen {
                 continue;
             }
@@ -293,12 +295,59 @@ impl Painter {
         }
     }
 
-    fn scrollbar(&mut self, editor: &mut Editor, width: f32, theme: Theme) {
-        if let Some(thumb) = scroll_thumb(editor, width) {
-            let shape = RoundedRect::from_rect(area(thumb), f64::from(thumb.w / 2.0)).to_path(0.1);
-            self.context.set_paint(paint(theme.border));
+    pub fn rounded(&mut self, rect: Rect, radius: f32, color: Color) {
+        self.context.set_paint(paint(color));
+        let shape = RoundedRect::from_rect(area(rect), f64::from(radius)).to_path(0.1);
+        self.context.fill_path(&shape);
+    }
+
+    /// A tab joined to the page below it: no lower edge.
+    pub fn tab(&mut self, rect: Rect, radius: f32, color: Color, border: Color, thick: f32) {
+        let shape = |inset: f32| {
+            let r = area(rect);
+            let inset = f64::from(inset);
+            let radii = (f64::from(radius), f64::from(radius), 0.0, 0.0);
+            let r = Area::new(r.x0 + inset, r.y0 + inset, r.x1 - inset, r.y1);
+            RoundedRect::from_rect(r, radii).to_path(0.1)
+        };
+        self.context.set_paint(paint(border));
+        self.context.fill_path(&shape(0.0));
+        self.context.set_paint(paint(color));
+        self.context.fill_path(&shape(thick));
+    }
+
+    /// A soft edge under something that floats above the page.
+    pub fn shadow(&mut self, rect: Rect, size: f32) {
+        for step in 1..=4u8 {
+            let grow = size * f32::from(step) / 4.0;
+            let around = Rect {
+                x: rect.x - grow / 2.0,
+                y: rect.y,
+                w: rect.w + grow,
+                h: rect.h + grow,
+            };
+            self.context.set_paint(peniko::Color::from_rgba8(0, 0, 0, 12));
+            let shape = RoundedRect::from_rect(area(around), f64::from(size)).to_path(0.1);
             self.context.fill_path(&shape);
         }
+    }
+
+    pub fn line(&mut self, points: &[(f32, f32)], width: f32, color: Color) {
+        let mut path = BezPath::new();
+        for (i, (x, y)) in points.iter().enumerate() {
+            let point = (f64::from(*x), f64::from(*y));
+            if i == 0 { path.move_to(point) } else { path.line_to(point) }
+        }
+        self.context.set_paint(paint(color));
+        self.context.set_stroke(Stroke::new(f64::from(width)));
+        self.context.stroke_path(&path);
+    }
+
+    /// Draw only what falls inside `rect`.
+    pub fn clip(&mut self, rect: Rect, draw: impl FnOnce(&mut Self)) {
+        self.context.push_clip_rect(&area(rect));
+        draw(self);
+        self.context.pop_clip();
     }
 
     pub fn fill(&mut self, rect: Rect, color: Color) {

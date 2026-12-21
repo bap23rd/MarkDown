@@ -5,10 +5,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use markdown::editor::{Editor, Move};
-use markdown::images::Images;
-use markdown::layout::Engine;
-use markdown::paint::{Painter, Status};
+use markdown::editor::Move;
+use markdown::paint::Painter;
+use markdown::settings::Settings;
+use markdown::shell::Shell;
 
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -25,33 +25,33 @@ fn main() {
         let text = page.repeat(copies);
         let mut painter = Painter::new(1100, 750);
         let start = Instant::now();
-        let images = Images::new(Arc::new(|| {}));
-        let mut editor = Editor::new(text, Engine::new(1.0), images);
-        editor.resize(1100.0, 724.0);
-        painter.draw(&mut editor, status());
+        let mut shell = Shell::new(1.0, Settings::default(), Arc::new(|| {}));
+        shell.resize(1100.0, 750.0);
+        shell.paste(&text);
+        shell.draw(&mut painter);
         let open = ms(start);
 
         // Type in the middle, where rows on both sides have to be kept.
-        let middle = editor.text().len() / 2;
-        let at = middle + editor.text()[middle..].find("the ").unwrap();
-        editor.select(at, at);
-        editor.reveal_cursor();
-        painter.draw(&mut editor, status());
+        let middle = text.len() / 2;
+        let at = middle + text[middle..].find("the ").unwrap();
+        shell.editor().select(at, at);
+        shell.editor().reveal_cursor();
+        shell.draw(&mut painter);
         let mut typing = sample(|| {
-            editor.insert("x");
-            painter.draw(&mut editor, status());
+            shell.editor().insert("x");
+            shell.draw(&mut painter);
         });
         typing.sort_by(f64::total_cmp);
 
         let mut scrolling = sample(|| {
-            editor.scroll_by(80.0);
-            painter.draw(&mut editor, status());
+            shell.editor().scroll_by(80.0);
+            shell.draw(&mut painter);
         });
         scrolling.sort_by(f64::total_cmp);
 
         let start = Instant::now();
-        editor.go(Move::DocEnd, false);
-        painter.draw(&mut editor, status());
+        shell.editor().go(Move::DocEnd, false);
+        shell.draw(&mut painter);
         let end = ms(start);
 
         println!(
@@ -61,10 +61,6 @@ fn main() {
             scrolling[SAMPLES / 2],
         );
     }
-}
-
-fn status() -> Status<'static> {
-    Status { left: "bench", right: "" }
 }
 
 fn sample(mut act: impl FnMut()) -> Vec<f64> {

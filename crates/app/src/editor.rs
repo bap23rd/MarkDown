@@ -3,9 +3,9 @@
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
-use std::path::Path;
 
 use markdown_core::parse::{self, Container, Marker, Row, RowKind};
+use markdown_core::tree::{Splice, Tree};
 use markdown_core::{Author, Document, Edit};
 use parley::{Affinity, Cursor};
 
@@ -45,7 +45,7 @@ pub struct Editor {
     pub doc: Document,
     pub engine: Engine,
     pub images: Images,
-    rows: Vec<Row>,
+    tree: Tree,
     slots: Vec<Slot>,
     /// Top of each row, plus the bottom of the last.
     tops: Vec<f32>,
@@ -56,6 +56,8 @@ pub struct Editor {
     column: Option<f32>,
     /// While the mouse is down, text must not shift under it.
     pub dragging: bool,
+    /// Search matches to show, in order.
+    pub highlights: Vec<Range<usize>>,
     pub scroll: f32,
     pub width: f32,
     pub height: f32,
@@ -64,10 +66,10 @@ pub struct Editor {
 impl Editor {
     pub fn new(text: String, engine: Engine, images: Images) -> Self {
         let mut editor = Self {
+            tree: Tree::new(&text, false),
             doc: Document::new(text),
             engine,
             images,
-            rows: vec![],
             slots: vec![],
             tops: vec![],
             tops_stale: true,
@@ -75,26 +77,15 @@ impl Editor {
             head: 0,
             column: None,
             dragging: false,
+            highlights: vec![],
             scroll: 0.0,
             width: 800.0,
             height: 600.0,
         };
-        editor.reparse();
+        editor.parse_all();
         editor.head = editor.nearest_stop(0);
         editor.anchor = editor.head;
         editor
-    }
-
-    /// Start again with another document, keeping the loaded fonts.
-    pub fn open(&mut self, text: String, path: Option<&Path>) {
-        self.images.set_document(path);
-        self.doc = Document::new(text);
-        self.slots.clear();
-        self.scroll = 0.0;
-        self.dragging = false;
-        self.reparse();
-        let start = self.nearest_stop(0);
-        self.select(start, start);
     }
 
     // ---- State -------------------------------------------------------------
@@ -136,16 +127,16 @@ impl Editor {
 
     pub fn toggle_source(&mut self) {
         self.engine.source_mode = !self.engine.source_mode;
-        self.slots.clear();
-        self.reparse();
+        self.parse_all();
         self.head = self.nearest_stop(self.head);
         self.anchor = self.head;
         self.reveal_cursor();
     }
 
-    fn forget_layouts(&mut self) {
+    /// The width, scale, theme or image folder changed.
+    pub fn forget_layouts(&mut self) {
         let width = self.column_width();
-        for (slot, row) in self.slots.iter_mut().zip(&self.rows) {
+        for (slot, row) in self.slots.iter_mut().zip(&self.tree.rows) {
             slot.layout = None;
             slot.height = self.engine.estimate(row, width);
         }
@@ -163,35 +154,41 @@ impl Editor {
 
     // ---- Rows and layouts --------------------------------------------------
 
-    /// Parse again, keeping the layouts of rows that did not change.
+    fn parse_all(&mut self) {
+        self.doc.take_change();
+        self.tree = Tree::new(self.doc.text(), self.engine.source_mode);
+        self.slots.clear();
+        self.replace_slots(Splice { old: 0..0, new: 0..self.tree.rows.len() });
+    }
+
+    /// Catch up with edits, keeping the layouts of rows that did not change.
     fn reparse(&mut self) {
-        let text = self.doc.text();
-        let rows =
-            if self.engine.source_mode { parse::parse_source(text) } else { parse::parse(text) };
-        let prints: Vec<u64> = rows.iter().map(|r| fingerprint(text, r)).collect();
-
-        let mut old = std::mem::take(&mut self.slots);
-        let same = |a: &Slot, b: &u64| a.fingerprint == *b;
-        let before = old.iter().zip(&prints).take_while(|(a, b)| same(a, b)).count();
-        let limit = old.len().min(prints.len()) - before;
-        let after = old
-            .iter()
-            .rev()
-            .zip(prints.iter().rev())
-            .take(limit)
-            .take_while(|(a, b)| same(a, b))
-            .count();
-
-        let tail = old.split_off(old.len() - after);
-        old.truncate(before);
-        let width = self.column_width();
-        for i in before..rows.len() - after {
-            let height = self.engine.estimate(&rows[i], width);
-            old.push(Slot { fingerprint: prints[i], height, layout: None });
+        if let Some(change) = self.doc.take_change() {
+            let splice = self.tree.update(self.doc.text(), &change);
+            self.replace_slots(splice);
         }
-        old.extend(tail);
-        self.slots = old;
-        self.rows = rows;
+    }
+
+    fn replace_slots(&mut self, Splice { old, new }: Splice) {
+        let text = self.doc.text();
+        let rows = &self.tree.rows[new];
+        let prints: Vec<u64> = rows.iter().map(|r| fingerprint(text, r)).collect();
+        let slots = &self.slots[old.clone()];
+        let same = |(a, b): &(&Slot, &u64)| a.fingerprint == **b;
+        let before = slots.iter().zip(&prints).take_while(same).count();
+        let limit = slots.len().min(prints.len()) - before;
+        let after = slots.iter().rev().zip(prints.iter().rev()).take(limit).take_while(same).count();
+
+        let width = self.column_width();
+        let changed = before..prints.len() - after;
+        let fresh: Vec<Slot> = changed
+            .map(|i| Slot {
+                fingerprint: prints[i],
+                height: self.engine.estimate(&rows[i], width),
+                layout: None,
+            })
+            .collect();
+        self.slots.splice(old.start + before..old.end - after, fresh);
         self.tops_stale = true;
     }
 
@@ -211,7 +208,7 @@ impl Editor {
 
     /// The selection as it affects row `i`, if it reveals syntax there.
     fn revealing(&self, i: usize) -> Option<Range<usize>> {
-        let range = &self.rows[i].range;
+        let range = &self.tree.rows[i].range;
         let inside = |p: usize| range.start <= p && p <= range.end;
         // Only where the cursor is: revealing every selected row would make
         // the text jump about.
@@ -230,7 +227,7 @@ impl Editor {
             },
             None => vec![],
         };
-        let base = self.rows[i].range.start;
+        let base = self.tree.rows[i].range.start;
         let reveal = if self.dragging {
             self.slots[i].layout.as_ref().and_then(|l| l.revealed.clone())
         } else {
@@ -246,7 +243,7 @@ impl Editor {
         let width = self.column_width();
         let layout = self.engine.row(
             self.doc.text(),
-            &self.rows[i],
+            &self.tree.rows[i],
             cursor,
             width,
             floats,
@@ -264,7 +261,7 @@ impl Editor {
     fn ensure_after_floats(&mut self, i: usize) -> f32 {
         let mut first = i;
         for back in (i.saturating_sub(12)..i).rev() {
-            let has_float = self.rows[back].content.iter().flat_map(|c| &c.pieces).any(|p| {
+            let has_float = self.tree.rows[back].content.iter().flat_map(|c| &c.pieces).any(|p| {
                 matches!(&p.kind, parse::PieceKind::Image(_, image) if image.float.is_some())
             });
             if has_float {
@@ -276,12 +273,12 @@ impl Editor {
 
     fn row_at_y(&mut self, y: f32) -> usize {
         self.update_tops();
-        let last = self.rows.len() - 1;
+        let last = self.tree.rows.len() - 1;
         self.tops[..=last].partition_point(|top| *top <= y).saturating_sub(1)
     }
 
     fn row_of(&self, position: usize) -> usize {
-        self.rows.partition_point(|r| r.range.end < position).min(self.rows.len() - 1)
+        self.tree.rows.partition_point(|r| r.range.end < position).min(self.tree.rows.len() - 1)
     }
 
     /// Lay out everything on screen and return those rows. Rows found to be
@@ -297,7 +294,7 @@ impl Editor {
             }
             let mut last = first;
             self.update_tops();
-            while last + 1 < self.rows.len() && self.tops[last + 1] < self.scroll + self.height {
+            while last + 1 < self.tree.rows.len() && self.tops[last + 1] < self.scroll + self.height {
                 last += 1;
                 self.ensure(last);
                 self.update_tops();
@@ -321,12 +318,12 @@ impl Editor {
     /// on screen.
     pub fn drawn(&self, i: usize) -> Option<(&Row, &RowLayout, f32)> {
         let layout = self.slots[i].layout.as_ref()?;
-        Some((&self.rows[i], layout, self.tops[i] - self.scroll))
+        Some((&self.tree.rows[i], layout, self.tops[i] - self.scroll))
     }
 
     pub fn content_height(&mut self) -> f32 {
         self.update_tops();
-        self.tops[self.rows.len()] + self.height * 0.4
+        self.tops[self.tree.rows.len()] + self.height * 0.4
     }
 
     fn clamp_scroll(&mut self) {
@@ -343,7 +340,7 @@ impl Editor {
 
     /// Is this somewhere the cursor can rest?
     fn is_stop(&self, i: usize) -> bool {
-        self.rows[i].kind != RowKind::Blank { gap: true }
+        self.tree.rows[i].kind != RowKind::Blank { gap: true }
     }
 
     /// `position`, or the closest place to it where the cursor can rest.
@@ -353,14 +350,14 @@ impl Editor {
             return position.max(self.first_position(i));
         }
         match (0..i).rev().find(|r| self.is_stop(*r)) {
-            Some(r) => self.rows[r].range.end,
+            Some(r) => self.tree.rows[r].range.end,
             None => position,
         }
     }
 
     /// First place to type in a row, after its list or quote prefix.
     fn first_position(&self, i: usize) -> usize {
-        let row = &self.rows[i];
+        let row = &self.tree.rows[i];
         let mut at = row.range.start;
         for piece in row.content.first().map_or(&[][..], |c| &c.pieces) {
             if piece.kind != parse::PieceKind::Prefix || piece.range.start != at {
@@ -378,7 +375,7 @@ impl Editor {
     fn locate(&mut self, position: usize) -> Option<(usize, usize, Cursor)> {
         let i = self.row_of(position);
         self.ensure_after_floats(i);
-        let relative = position - self.rows[i].range.start;
+        let relative = position - self.tree.rows[i].range.start;
         let layout = self.slots[i].layout.as_ref()?;
         let distance = |b: &TextBox| {
             b.range.start.saturating_sub(relative) + relative.saturating_sub(b.range.end)
@@ -418,7 +415,7 @@ impl Editor {
         let mut i = self.row_at_y(y);
         if !self.is_stop(i) {
             let middle = self.tops[i] + self.slots[i].height / 2.0;
-            let below = (i + 1..self.rows.len()).find(|r| self.is_stop(*r));
+            let below = (i + 1..self.tree.rows.len()).find(|r| self.is_stop(*r));
             let above = (0..i).rev().find(|r| self.is_stop(*r));
             i = match (above, below) {
                 (Some(a), Some(b)) => if y < middle { a } else { b },
@@ -428,7 +425,7 @@ impl Editor {
         self.ensure_after_floats(i);
         self.update_tops();
         let (x, y) = (x - self.column_left(), y - self.tops[i]);
-        let start = self.rows[i].range.start;
+        let start = self.tree.rows[i].range.start;
         let Some(layout) = &self.slots[i].layout else { return start };
         let distance = |b: &TextBox| {
             let dx = (b.area.x - x).max(x - b.area.x - b.area.w).max(0.0);
@@ -450,7 +447,7 @@ impl Editor {
             for b in &layout.boxes {
                 let (x, y) = (x - left - b.x, y - self.tops[i] - b.y);
                 if let Some(at) = b.pictures.iter().position(|p| p.rect.contains(x, y)) {
-                    let mut images = self.rows[i].content.iter().flat_map(|c| &c.pieces);
+                    let mut images = self.tree.rows[i].content.iter().flat_map(|c| &c.pieces);
                     let is_image =
                         |p: &&parse::Piece| matches!(p.kind, parse::PieceKind::Image(..));
                     return images.by_ref().filter(is_image).nth(at).map(|p| p.range.end);
@@ -491,13 +488,13 @@ impl Editor {
     pub fn select_row_at(&mut self, x: f32, y: f32) {
         self.point(x, y, false);
         let i = self.row_of(self.head);
-        self.select(self.first_position(i), self.rows[i].range.end);
+        self.select(self.first_position(i), self.tree.rows[i].range.end);
     }
 
     fn toggle_task_at(&mut self, x: f32, y: f32) -> bool {
         let i = self.row_at_y(y);
-        let Some(Marker::Task(done, range)) = &self.rows[i].marker else { return false };
-        let indent = self.engine.indent(&self.rows[i].containers);
+        let Some(Marker::Task(done, range)) = &self.tree.rows[i].marker else { return false };
+        let indent = self.engine.indent(&self.tree.rows[i].containers);
         let x = x - self.column_left();
         let size = 26.0 * self.engine.scale;
         if x < indent - size || x >= indent || y > self.tops[i] + self.engine.line_height() {
@@ -545,7 +542,7 @@ impl Editor {
                 let y = ((place.y0 + place.y1) / 2.0) as f32;
                 let x = if to == Move::LineStart { -1.0 } else { 1e6 };
                 let index = Cursor::from_point(&text_box.layout, x, y).index();
-                self.rows[i].range.start + text_box.shown.to_source(index) - layout.base
+                self.tree.rows[i].range.start + text_box.shown.to_source(index) - layout.base
             }
         }
     }
@@ -556,7 +553,7 @@ impl Editor {
         let Some((i, b, cursor)) = self.locate(head) else {
             return self.neighbour(self.row_of(head), forward);
         };
-        let start = self.rows[i].range.start;
+        let start = self.tree.rows[i].range.start;
         let slot = self.slots[i].layout.as_ref().unwrap();
         let text_box = &slot.boxes[b];
         let mut next = cursor;
@@ -588,13 +585,13 @@ impl Editor {
     /// Nearest end of the next row the cursor can rest in.
     fn neighbour(&self, i: usize, forward: bool) -> usize {
         if forward {
-            (i + 1..self.rows.len())
+            (i + 1..self.tree.rows.len())
                 .find(|r| self.is_stop(*r))
                 .map_or(self.head, |r| self.first_position(r))
         } else {
-            (0..i).rev().find(|r| self.is_stop(*r)).map_or(self.head, |r| match self.rows[r].kind {
-                RowKind::Table { .. } => self.rows[r].content.last().map_or(0, |c| c.range.end),
-                _ => self.rows[r].range.end,
+            (0..i).rev().find(|r| self.is_stop(*r)).map_or(self.head, |r| match self.tree.rows[r].kind {
+                RowKind::Table { .. } => self.tree.rows[r].content.last().map_or(0, |c| c.range.end),
+                _ => self.tree.rows[r].range.end,
             })
         }
     }
@@ -669,6 +666,21 @@ impl Editor {
         self.edit(vec![Edit::new(range, insert)], head, head);
     }
 
+    /// Replace each of these ranges, which must be in order, as one undo step.
+    pub fn replace_all(&mut self, ranges: &[Range<usize>], insert: &str) {
+        let Some(first) = ranges.first() else { return };
+        let at = first.start;
+        // Last first, so that earlier positions stay correct.
+        let edits = ranges.iter().rev().map(|r| Edit::new(r.clone(), insert)).collect();
+        self.doc.seal();
+        self.doc.apply_all(Author::LOCAL, edits);
+        self.doc.seal();
+        self.reparse();
+        let at = self.nearest_stop(at);
+        self.select(at, at);
+        self.reveal_cursor();
+    }
+
     pub fn insert(&mut self, text: &str) {
         self.replace(self.selection(), text);
     }
@@ -677,7 +689,7 @@ impl Editor {
     pub fn paste(&mut self, text: &str) {
         self.doc.seal();
         let text = text.replace("\r\n", "\n");
-        if matches!(self.rows[self.row_of(self.head)].kind, RowKind::Table { .. }) {
+        if matches!(self.tree.rows[self.row_of(self.head)].kind, RowKind::Table { .. }) {
             // A line break would end the table.
             self.insert(text.trim_end().replace('\n', "<br>").as_str());
         } else {
@@ -693,7 +705,7 @@ impl Editor {
         }
         let head = self.head;
         let i = self.row_of(head);
-        let row = &self.rows[i];
+        let row = &self.tree.rows[i];
         if matches!(to, Move::Left | Move::WordLeft) && !self.engine.source_mode {
             let first = self.first_position(i);
             if head == first && first > row.range.start && row.content.len() == 1 {
@@ -704,7 +716,7 @@ impl Editor {
         let target = self.target(to);
         // A table's structure is not editable by backspacing out of a cell.
         let cell = |p: usize| {
-            let row = &self.rows[self.row_of(p)];
+            let row = &self.tree.rows[self.row_of(p)];
             let table = matches!(row.kind, RowKind::Table { .. });
             table.then(|| {
                 row.content.iter().position(|c| c.range.start <= p && p <= c.range.end)
@@ -727,7 +739,7 @@ impl Editor {
             self.replace(self.selection(), "");
         }
         let head = self.head;
-        let row = &self.rows[self.row_of(head)];
+        let row = &self.tree.rows[self.row_of(head)];
         let text = self.doc.text();
         let line_start = text[..head].rfind('\n').map_or(0, |i| i + 1);
         let quotes: String = {
@@ -778,7 +790,7 @@ impl Editor {
     /// Shift+Enter: a line break inside the same block.
     pub fn line_break(&mut self) {
         self.doc.seal();
-        let row = &self.rows[self.row_of(self.head)];
+        let row = &self.tree.rows[self.row_of(self.head)];
         let insert = match row.kind {
             _ if self.engine.source_mode => "\n",
             RowKind::Paragraph | RowKind::Table { .. } => "<br>",
@@ -791,7 +803,7 @@ impl Editor {
     pub fn tab(&mut self, back: bool) {
         let head = self.head;
         let i = self.row_of(head);
-        let row = &self.rows[i];
+        let row = &self.tree.rows[i];
         if matches!(row.kind, RowKind::Table { .. }) {
             let cell = row.content.iter().rposition(|c| c.range.start <= head).unwrap_or(0);
             let next = if back { cell.checked_sub(1) } else { Some(cell + 1) };
