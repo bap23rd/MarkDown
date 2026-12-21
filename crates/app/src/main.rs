@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use markdown::assets::{self, Source};
+use markdown::layout::Rect;
 use markdown::paint::Painter;
 use markdown::settings::Settings;
 use markdown::shell::{Command, Outcome, Shell};
@@ -57,6 +58,8 @@ struct Main {
     dropping: bool,
     /// The page needs drawing again, not just the cursor.
     stale: bool,
+    /// Where the cursor was last put on screen.
+    caret: Option<Rect>,
     blink_on: bool,
     next_blink: Instant,
     focused: bool,
@@ -96,6 +99,7 @@ impl ApplicationHandler<()> for App {
             modifiers: ModifiersState::empty(),
             dropping: false,
             stale: true,
+            caret: None,
             blink_on: true,
             next_blink: Instant::now() + BLINK,
             focused: true,
@@ -248,9 +252,11 @@ impl Main {
             return;
         }
         let begun = Instant::now();
+        let mut changed = vec![];
         if self.stale {
             self.stale = false;
             self.shell.draw(&mut self.painter);
+            changed.extend_from_slice(self.painter.changed());
             let title = self.shell.title();
             if self.window.title() != title {
                 self.window.set_title(&title);
@@ -262,8 +268,21 @@ impl Main {
 
         let width = usize::from(self.painter.pixmap.width());
         let mut buffer = self.surface.buffer_mut().expect("a buffer");
-        for (to, from) in buffer.iter_mut().zip(self.painter.pixmap.data()) {
-            *to = u32::from(from.r) << 16 | u32::from(from.g) << 8 | u32::from(from.b);
+        // The buffer still holds the last frame, unless it is new.
+        let height = buffer.len() / width;
+        if buffer.age() != 1 {
+            changed.clear();
+            changed.push(0..height);
+        } else if let Some(old) = self.caret {
+            changed.push(old.y as usize..((old.y + old.h).ceil() as usize).min(height));
+        }
+        self.caret = caret;
+        for rows in changed {
+            let pixels = rows.start * width..rows.end * width;
+            let from = self.painter.pixmap.data().get(pixels.clone()).unwrap_or_default();
+            for (to, from) in buffer.get_mut(pixels).unwrap_or_default().iter_mut().zip(from) {
+                *to = u32::from(from.r) << 16 | u32::from(from.g) << 8 | u32::from(from.b);
+            }
         }
         if let Some(caret) = caret {
             let c = self.shell.editor().engine.theme.text;

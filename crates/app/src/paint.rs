@@ -1,19 +1,70 @@
 //! Draws the editor into a pixel buffer.
+//!
+//! Drawing is recorded first. Each thin strip of the window is then compared
+//! with the frame before, and only strips that differ are turned into pixels.
+
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
+use std::sync::Arc;
 
 use markdown_core::parse::{Container, Marker, Row, RowKind};
 use parley::{Affinity, Cursor, Layout, PositionedLayoutItem, Selection};
-use vello_cpu::kurbo::{Affine, BezPath, Rect as Area, RoundedRect, Shape, Stroke};
-use vello_cpu::peniko::{self, ImageSampler};
-use vello_cpu::{Glyph, Image, ImageSource, Pixmap, RenderContext, Resources};
+
+use vello_cpu::kurbo::{Affine, BezPath, PathEl, Rect as Area, RoundedRect, Shape, Stroke};
+use vello_cpu::peniko::{self, FontData, ImageSampler};
+use vello_cpu::{
+    Glyph, Image, ImageSource, Pixmap, PixmapMut, RasterizerSettings, RenderContext, Resources,
+};
 
 use crate::editor::Editor;
 use crate::layout::{Ink, Rect, RowLayout};
 use crate::theme::{Color, Theme};
 
+/// Height of the strips compared between frames.
+const STRIP: usize = 8;
+
 pub struct Painter {
     context: RenderContext,
     resources: Resources,
     pub pixmap: Pixmap,
+    frame: Frame,
+    /// Kept so that a picture's address cannot be reused while it is compared.
+    before: Frame,
+    /// What each strip holds, as a hash of everything drawn in it.
+    strips: Vec<u64>,
+    clip: Area,
+    changed: Vec<Range<usize>>,
+}
+
+#[derive(Default)]
+struct Frame {
+    marks: Vec<Mark>,
+    glyphs: Vec<Glyph>,
+    coords: Vec<i16>,
+}
+
+/// One thing to draw, and where it can leave pixels.
+struct Mark {
+    ink: Drawn,
+    clip: Area,
+    strips: Range<usize>,
+}
+
+enum Drawn {
+    Fill(Area, peniko::Color),
+    Path(BezPath, peniko::Color),
+    Line(BezPath, f64, peniko::Color),
+    Text(Box<Run>),
+    Picture(Area, Arc<Pixmap>),
+}
+
+struct Run {
+    at: (f64, f64),
+    font: FontData,
+    size: f32,
+    glyphs: Range<usize>,
+    coords: Range<usize>,
+    color: peniko::Color,
 }
 
 impl Painter {
@@ -24,25 +75,159 @@ impl Painter {
             context: RenderContext::new(width, height),
             resources: Resources::new(),
             pixmap: Pixmap::new(width, height),
+            frame: Frame::default(),
+            before: Frame::default(),
+            strips: vec![],
+            clip: Area::ZERO,
+            changed: vec![],
         }
     }
 
+    /// Rows of pixels that the last `finish` drew again.
+    pub fn changed(&self) -> &[Range<usize>] {
+        &self.changed
+    }
+
     pub fn begin(&mut self, background: Color) {
-        self.context.reset();
+        std::mem::swap(&mut self.frame, &mut self.before);
+        self.frame.marks.clear();
+        self.frame.glyphs.clear();
+        self.frame.coords.clear();
         let (w, h) = (f32::from(self.pixmap.width()), f32::from(self.pixmap.height()));
-        self.fill(Rect { x: 0.0, y: 0.0, w, h }, background);
+        let all = Rect { x: 0.0, y: 0.0, w, h };
+        self.clip = area(all);
+        self.fill(all, background);
     }
 
     pub fn finish(&mut self) {
-        self.context.flush();
-        self.context.render(&mut self.pixmap, &mut self.resources);
+        let height = usize::from(self.pixmap.height());
+        let mut strips = vec![DefaultHasher::default(); height.div_ceil(STRIP)];
+        for mark in &self.frame.marks {
+            let hash = self.frame.hash(mark);
+            for strip in &mut strips[mark.strips.clone()] {
+                strip.write_u64(hash);
+            }
+        }
+        let strips: Vec<u64> = strips.iter().map(Hasher::finish).collect();
+
+        self.changed.clear();
+        for (i, strip) in strips.iter().enumerate() {
+            if self.strips.get(i) == Some(strip) {
+                continue;
+            }
+            match self.changed.last_mut() {
+                // Going back for a small gap costs more than drawing it.
+                Some(last) if last.end + 2 >= i => last.end = i + 1,
+                _ => self.changed.push(i..i + 1),
+            }
+        }
+        self.strips = strips;
+        for i in 0..self.changed.len() {
+            let strips = self.changed[i].clone();
+            let rows = strips.start * STRIP..(strips.end * STRIP).min(height);
+            self.render(&strips, &rows);
+            self.changed[i] = rows;
+        }
+    }
+
+    /// Turn some rows of the recorded frame into pixels.
+    fn render(&mut self, strips: &Range<usize>, rows: &Range<usize>) {
+        let context = &mut self.context;
+        context.reset();
+        let (width, height) = (self.pixmap.width(), self.pixmap.height());
+        let whole = Area::new(0.0, 0.0, f64::from(width), f64::from(height));
+        let band = Area::new(0.0, rows.start as f64, whole.x1, rows.end as f64);
+        let mut clip = whole;
+        for mark in &self.frame.marks {
+            if mark.strips.start >= strips.end || mark.strips.end <= strips.start {
+                continue;
+            }
+            if mark.clip != clip {
+                if clip != whole {
+                    context.pop_clip();
+                }
+                clip = mark.clip;
+                if clip != whole {
+                    context.push_clip_rect(&clip);
+                }
+            }
+            match &mark.ink {
+                Drawn::Fill(rect, color) => {
+                    context.set_paint(*color);
+                    context.fill_rect(&rect.intersect(band));
+                }
+                Drawn::Path(path, color) => {
+                    context.set_paint(*color);
+                    context.fill_path(path);
+                }
+                Drawn::Line(path, width, color) => {
+                    context.set_paint(*color);
+                    context.set_stroke(Stroke::new(*width));
+                    context.stroke_path(path);
+                }
+                Drawn::Text(run) => {
+                    context.set_transform(Affine::translate(run.at));
+                    context.set_paint(run.color);
+                    // A font that cannot be drawn leaves a gap rather than a crash.
+                    let _ = context
+                        .glyph_run(&mut self.resources, &run.font)
+                        .font_size(run.size)
+                        .hint(true)
+                        // The cache would save half a millisecond a page and cost
+                        // 64 MB, a size the library fixes.
+                        .atlas_cache(false)
+                        .normalized_coords(&self.frame.coords[run.coords.clone()])
+                        .fill_glyphs(self.frame.glyphs[run.glyphs.clone()].iter().copied());
+                    context.reset_transform();
+                }
+                Drawn::Picture(rect, pixels) => {
+                    context.set_transform(Affine::translate((rect.x0, rect.y0)));
+                    context.set_paint(Image {
+                        image: ImageSource::Pixmap(pixels.clone()),
+                        sampler: ImageSampler::default(),
+                    });
+                    context.fill_rect(&Area::new(0.0, 0.0, rect.width(), rect.height()));
+                    context.reset_transform();
+                }
+            }
+        }
+        if clip != whole {
+            context.pop_clip();
+        }
+        context.flush();
+        let line = usize::from(width) * 4;
+        let pixels = &mut self.pixmap.data_as_u8_slice_mut()[rows.start * line..rows.end * line];
+        let target = PixmapMut::new(width, rows.len() as u16, pixels).expect("whole rows");
+        let settings =
+            RasterizerSettings { offset: (0, -(rows.start as i32)), ..RasterizerSettings::default() };
+        context.render_with(target, &mut self.resources, settings);
+    }
+
+    /// Record something that stays between `top` and `bottom`.
+    fn mark(&mut self, ink: Drawn, top: f64, bottom: f64) {
+        let (top, bottom) = (top.max(self.clip.y0), bottom.min(self.clip.y1));
+        if top >= bottom || self.clip.x0 >= self.clip.x1 {
+            return;
+        }
+        let strips = top as usize / STRIP..(bottom.ceil() as usize).div_ceil(STRIP);
+        self.frame.marks.push(Mark { ink, clip: self.clip, strips });
+    }
+
+    fn path(&mut self, path: BezPath, color: Color) {
+        let bounds = path.bounding_box();
+        self.mark(Drawn::Path(path, paint(color)), bounds.y0, bounds.y1);
+    }
+
+    fn stroke(&mut self, path: BezPath, width: f64, color: Color) {
+        let bounds = path.bounding_box().inflate(2.0 * width, 2.0 * width);
+        self.mark(Drawn::Line(path, width, paint(color)), bounds.y0, bounds.y1);
     }
 
     /// Draw a document into part of the window.
     pub fn page(&mut self, editor: &mut Editor, place: Rect) {
         let theme = editor.engine.theme;
         let visible = editor.visible();
-        self.context.push_clip_rect(&area(place));
+        let outside = self.narrow(place);
         // A floating image can hang below its own row, so draw those too.
         for i in visible.start.saturating_sub(12)..visible.end {
             self.row(editor, i, place, theme);
@@ -51,7 +236,7 @@ impl Painter {
             let thumb = Rect { x: place.x + thumb.x, y: place.y + thumb.y, ..thumb };
             self.rounded(thumb, thumb.w / 2.0, theme.border);
         }
-        self.context.pop_clip();
+        self.clip = outside;
     }
 
     fn row(&mut self, editor: &mut Editor, i: usize, place: Rect, theme: Theme) {
@@ -118,10 +303,10 @@ impl Painter {
                     if picture.path.is_none() {
                         let text = format!("Image not found: {}", picture.alt);
                         let label = editor.engine.label(&text, 12.0, theme.muted);
-                        self.context.push_clip_rect(&area(rect));
+                        let outside = self.narrow(rect);
                         let y = rect.y + (rect.h - label.height()) / 2.0;
                         self.text(&label, rect.x + 10.0 * s, y, theme.muted);
-                        self.context.pop_clip();
+                        self.clip = outside;
                     }
                 }
             }
@@ -175,9 +360,7 @@ impl Painter {
                 let y = top + layout.boxes.first().map_or(0.0, |b| b.y) - 11.0 * s;
                 let bottom = top + layout.height;
                 let rect = Rect { x, y, w: inner, h: bottom - y };
-                self.context.set_paint(paint(theme.panel));
-                let path = RoundedRect::from_rect(area(rect), f64::from(6.0 * s)).to_path(0.1);
-                self.context.fill_path(&path);
+                self.rounded(rect, 6.0 * s, theme.panel);
             }
             RowKind::Heading(1) => {
                 let y = top + layout.height - (2.0 * s).round();
@@ -207,11 +390,10 @@ impl Painter {
 
     /// Text with its highlights, underlines and strikethroughs.
     pub fn text(&mut self, layout: &Layout<Ink>, x: f32, y: f32, fallback: Color) {
-        self.context.set_transform(Affine::translate((f64::from(x), f64::from(y))));
-        let bounds = f32::from(self.pixmap.height());
+        let (above, below) = (self.clip.y0 as f32, self.clip.y1 as f32);
         for line in layout.lines() {
             let metrics = line.metrics();
-            if y + metrics.block_max_coord < 0.0 || y + metrics.block_min_coord > bounds {
+            if y + metrics.block_max_coord < above || y + metrics.block_min_coord > below {
                 continue;
             }
             for item in line.items() {
@@ -220,8 +402,8 @@ impl Painter {
                 if let Some(background) = ink.background {
                     let font = run.run().font_metrics();
                     let rect = Rect {
-                        x: run.offset() - 1.0,
-                        y: run.baseline() - font.ascent - 1.0,
+                        x: x + run.offset() - 1.0,
+                        y: y + run.baseline() - font.ascent - 1.0,
                         w: run.advance() + 2.0,
                         h: font.ascent + font.descent + 2.0,
                     };
@@ -233,72 +415,61 @@ impl Painter {
                 let style = run.style();
                 let font = run.run();
                 let color = if style.brush == Ink::default() { fallback } else { style.brush.color };
-                self.context.set_paint(paint(color));
-                let coords: &[i16] = bytemuck::cast_slice(font.normalized_coords());
-                let glyphs = run.positioned_glyphs().map(|g| Glyph { id: g.id, x: g.x, y: g.y });
-                // A font that cannot be drawn leaves a gap rather than a crash.
-                let _ = self
-                    .context
-                    .glyph_run(&mut self.resources, font.font())
-                    .font_size(font.font_size())
-                    .hint(true)
-                    // The cache would save half a millisecond a page and cost
-                    // 64 MB, a size the library fixes.
-                    .atlas_cache(false)
-                    .normalized_coords(coords)
-                    .fill_glyphs(glyphs);
                 let metrics = font.font_metrics();
+                let (glyphs, coords) = (self.frame.glyphs.len(), self.frame.coords.len());
+                let placed = run.positioned_glyphs().map(|g| Glyph { id: g.id, x: g.x, y: g.y });
+                self.frame.glyphs.extend(placed);
+                self.frame.coords.extend_from_slice(bytemuck::cast_slice(font.normalized_coords()));
+                let ink = Run {
+                    at: (f64::from(x), f64::from(y)),
+                    font: font.font().clone(),
+                    size: font.font_size(),
+                    glyphs: glyphs..self.frame.glyphs.len(),
+                    coords: coords..self.frame.coords.len(),
+                    color: paint(color),
+                };
+                // Stacked accents can reach past the font's own limits.
+                let spare = font.font_size() / 2.0;
+                let top = y + run.baseline() - metrics.ascent - spare;
+                let bottom = y + run.baseline() + metrics.descent + spare;
+                self.mark(Drawn::Text(Box::new(ink)), f64::from(top), f64::from(bottom));
                 let lines = [
                     (&style.underline, metrics.underline_offset, metrics.underline_size),
                     (&style.strikethrough, metrics.strikethrough_offset, metrics.strikethrough_size),
                 ];
                 for (decoration, offset, size) in lines {
                     if decoration.is_some() {
-                        let y = (run.baseline() - offset).round();
-                        let rect = Rect { x: run.offset(), y, w: run.advance(), h: size.max(1.0).round() };
+                        let y = y + (run.baseline() - offset).round();
+                        let rect = Rect { x: x + run.offset(), y, w: run.advance(), h: size.max(1.0).round() };
                         self.fill(rect, color);
                     }
                 }
             }
         }
-        self.context.reset_transform();
     }
 
-    fn picture(&mut self, rect: Rect, pixels: std::sync::Arc<Pixmap>) {
-        let (x, y) = (f64::from(rect.x.round()), f64::from(rect.y.round()));
-        self.context.set_transform(Affine::translate((x, y)));
-        self.context.set_paint(Image {
-            image: ImageSource::Pixmap(pixels),
-            sampler: ImageSampler::default(),
-        });
-        self.context.fill_rect(&Area::new(0.0, 0.0, f64::from(rect.w), f64::from(rect.h)));
-        self.context.reset_transform();
+    fn picture(&mut self, rect: Rect, pixels: Arc<Pixmap>) {
+        let place = area(Rect { x: rect.x.round(), y: rect.y.round(), ..rect });
+        self.mark(Drawn::Picture(place, pixels), place.y0, place.y1);
     }
 
     fn checkbox(&mut self, rect: Rect, done: bool, s: f32, theme: Theme) {
         let shape = RoundedRect::from_rect(area(rect), f64::from(3.0 * s)).to_path(0.1);
         if done {
-            self.context.set_paint(paint(theme.text));
-            self.context.fill_path(&shape);
+            self.path(shape, theme.text);
             let at = |x: f32, y: f32| (f64::from(rect.x + x * rect.w), f64::from(rect.y + y * rect.h));
             let mut tick = BezPath::new();
             tick.move_to(at(0.24, 0.52));
             tick.line_to(at(0.43, 0.71));
             tick.line_to(at(0.77, 0.31));
-            self.context.set_paint(paint(theme.background));
-            self.context.set_stroke(Stroke::new(f64::from(1.8 * s)));
-            self.context.stroke_path(&tick);
+            self.stroke(tick, f64::from(1.8 * s), theme.background);
         } else {
-            self.context.set_paint(paint(theme.muted));
-            self.context.set_stroke(Stroke::new(f64::from(1.2 * s)));
-            self.context.stroke_path(&shape);
+            self.stroke(shape, f64::from(1.2 * s), theme.muted);
         }
     }
 
     pub fn rounded(&mut self, rect: Rect, radius: f32, color: Color) {
-        self.context.set_paint(paint(color));
-        let shape = RoundedRect::from_rect(area(rect), f64::from(radius)).to_path(0.1);
-        self.context.fill_path(&shape);
+        self.path(RoundedRect::from_rect(area(rect), f64::from(radius)).to_path(0.1), color);
     }
 
     /// A tab joined to the page below it: no lower edge.
@@ -310,10 +481,8 @@ impl Painter {
             let r = Area::new(r.x0 + inset, r.y0 + inset, r.x1 - inset, r.y1);
             RoundedRect::from_rect(r, radii).to_path(0.1)
         };
-        self.context.set_paint(paint(border));
-        self.context.fill_path(&shape(0.0));
-        self.context.set_paint(paint(color));
-        self.context.fill_path(&shape(thick));
+        self.path(shape(0.0), border);
+        self.path(shape(thick), color);
     }
 
     /// A soft edge under something that floats above the page.
@@ -326,9 +495,10 @@ impl Painter {
                 w: rect.w + grow,
                 h: rect.h + grow,
             };
-            self.context.set_paint(peniko::Color::from_rgba8(0, 0, 0, 12));
             let shape = RoundedRect::from_rect(area(around), f64::from(size)).to_path(0.1);
-            self.context.fill_path(&shape);
+            let bounds = shape.bounding_box();
+            let ink = Drawn::Path(shape, peniko::Color::from_rgba8(0, 0, 0, 12));
+            self.mark(ink, bounds.y0, bounds.y1);
         }
     }
 
@@ -338,21 +508,86 @@ impl Painter {
             let point = (f64::from(*x), f64::from(*y));
             if i == 0 { path.move_to(point) } else { path.line_to(point) }
         }
-        self.context.set_paint(paint(color));
-        self.context.set_stroke(Stroke::new(f64::from(width)));
-        self.context.stroke_path(&path);
+        self.stroke(path, f64::from(width), color);
     }
 
     /// Draw only what falls inside `rect`.
     pub fn clip(&mut self, rect: Rect, draw: impl FnOnce(&mut Self)) {
-        self.context.push_clip_rect(&area(rect));
+        let outside = self.narrow(rect);
         draw(self);
-        self.context.pop_clip();
+        self.clip = outside;
+    }
+
+    /// Clip to `rect` as well, returning the clip to put back afterwards.
+    fn narrow(&mut self, rect: Rect) -> Area {
+        let inside = self.clip.intersect(area(rect));
+        std::mem::replace(&mut self.clip, inside)
     }
 
     pub fn fill(&mut self, rect: Rect, color: Color) {
-        self.context.set_paint(paint(color));
-        self.context.fill_rect(&area(rect));
+        let rect = area(rect);
+        self.mark(Drawn::Fill(rect, paint(color)), rect.y0, rect.y1);
+    }
+}
+
+impl Frame {
+    /// The same for two marks only if they draw the same thing.
+    fn hash(&self, mark: &Mark) -> u64 {
+        let mut state = DefaultHasher::default();
+        let to = &mut state;
+        let number = |to: &mut DefaultHasher, n: f64| to.write_u64(n.to_bits());
+        let area = |to: &mut DefaultHasher, a: &Area| [a.x0, a.y0, a.x1, a.y1].map(|n| number(to, n));
+        let color = |to: &mut DefaultHasher, c: &peniko::Color| c.to_rgba8().to_u32().hash(to);
+        let path = |to: &mut DefaultHasher, path: &BezPath| {
+            for part in path {
+                std::mem::discriminant(&part).hash(to);
+                let points = match part {
+                    PathEl::MoveTo(a) | PathEl::LineTo(a) => vec![a],
+                    PathEl::QuadTo(a, b) => vec![a, b],
+                    PathEl::CurveTo(a, b, c) => vec![a, b, c],
+                    PathEl::ClosePath => vec![],
+                };
+                for point in points {
+                    number(to, point.x);
+                    number(to, point.y);
+                }
+            }
+        };
+        area(to, &mark.clip);
+        std::mem::discriminant(&mark.ink).hash(to);
+        match &mark.ink {
+            Drawn::Fill(rect, ink) => {
+                area(to, rect);
+                color(to, ink);
+            }
+            Drawn::Path(shape, ink) => {
+                path(to, shape);
+                color(to, ink);
+            }
+            Drawn::Line(shape, width, ink) => {
+                path(to, shape);
+                number(to, *width);
+                color(to, ink);
+            }
+            Drawn::Text(run) => {
+                number(to, run.at.0);
+                number(to, run.at.1);
+                run.font.data.id().hash(to);
+                run.font.index.hash(to);
+                run.size.to_bits().hash(to);
+                color(to, &run.color);
+                self.coords[run.coords.clone()].hash(to);
+                for glyph in &self.glyphs[run.glyphs.clone()] {
+                    glyph.id.hash(to);
+                    to.write_u64(u64::from(glyph.x.to_bits()) << 32 | u64::from(glyph.y.to_bits()));
+                }
+            }
+            Drawn::Picture(rect, pixels) => {
+                area(to, rect);
+                Arc::as_ptr(pixels).hash(to);
+            }
+        }
+        state.finish()
     }
 }
 

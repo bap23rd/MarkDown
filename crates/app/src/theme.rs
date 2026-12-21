@@ -1,6 +1,8 @@
 //! Colours. See `Resources/StyleGuide.md`: white, black and light grey, with
 //! colour kept for things that mean something.
 
+use markdown_core::code::Token;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Color {
     pub r: u8,
@@ -40,6 +42,36 @@ pub struct Theme {
     pub mark: Color,
     /// Behind text matching a search.
     pub found: Color,
+    pub code: CodeColors,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CodeColors {
+    pub comment: Color,
+    pub keyword: Color,
+    pub string: Color,
+    pub number: Color,
+    pub kind: Color,
+    pub function: Color,
+    pub name: Color,
+    pub added: Color,
+    pub removed: Color,
+}
+
+impl CodeColors {
+    pub fn of(&self, token: Token) -> Color {
+        match token {
+            Token::Comment => self.comment,
+            Token::Keyword => self.keyword,
+            Token::String => self.string,
+            Token::Number => self.number,
+            Token::Type => self.kind,
+            Token::Function => self.function,
+            Token::Name => self.name,
+            Token::Added => self.added,
+            Token::Removed => self.removed,
+        }
+    }
 }
 
 impl Theme {
@@ -68,6 +100,17 @@ pub const LIGHT: Theme = Theme {
     selection: Color::rgb(0xcf, 0xde, 0xfb),
     mark: Color::rgb(0xff, 0xf0, 0x9e),
     found: Color::rgb(0xfd, 0xe3, 0xb8),
+    code: CodeColors {
+        comment: Color::rgb(0x63, 0x6c, 0x76),
+        keyword: Color::rgb(0xb3, 0x1d, 0x35),
+        string: Color::rgb(0x0f, 0x5f, 0x3c),
+        number: Color::rgb(0x05, 0x50, 0xae),
+        kind: Color::rgb(0x8a, 0x45, 0x00),
+        function: Color::rgb(0x6f, 0x42, 0xc1),
+        name: Color::rgb(0x05, 0x50, 0xae),
+        added: Color::rgb(0x0f, 0x6b, 0x35),
+        removed: Color::rgb(0xb3, 0x1d, 0x35),
+    },
 };
 
 pub const DARK: Theme = Theme {
@@ -81,11 +124,37 @@ pub const DARK: Theme = Theme {
     selection: Color::rgb(0x2f, 0x48, 0x78),
     mark: Color::rgb(0x6b, 0x5a, 0x14),
     found: Color::rgb(0x6a, 0x4a, 0x1c),
+    code: CodeColors {
+        comment: Color::rgb(0x9a, 0xa2, 0xab),
+        keyword: Color::rgb(0xff, 0x8c, 0x85),
+        string: Color::rgb(0x8f, 0xd6, 0xa8),
+        number: Color::rgb(0x82, 0xc0, 0xff),
+        kind: Color::rgb(0xff, 0xb3, 0x77),
+        function: Color::rgb(0xd2, 0xa8, 0xff),
+        name: Color::rgb(0x82, 0xc0, 0xff),
+        added: Color::rgb(0x7e, 0xe0, 0x9a),
+        removed: Color::rgb(0xff, 0x8c, 0x85),
+    },
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_is_readable_on_its_panel() {
+        let tokens = [
+            Token::Comment, Token::Keyword, Token::String, Token::Number, Token::Type,
+            Token::Function, Token::Name, Token::Added, Token::Removed,
+        ];
+        for theme in [LIGHT, DARK] {
+            for token in tokens {
+                let (a, b) = (theme.code.of(token).brightness(), theme.panel.brightness());
+                let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                assert!(contrast >= 4.5, "{token:?}: {contrast}");
+            }
+        }
+    }
 
     #[test]
     fn dark_mode_keeps_chosen_colours_readable() {

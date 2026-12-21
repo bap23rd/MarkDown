@@ -13,7 +13,7 @@ use markdown::shell::Shell;
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const SAMPLES: usize = 100;
+const SAMPLES: usize = 50;
 /// People pause between keys, and an idle computer is slower to respond.
 const PAUSE: Duration = Duration::from_millis(60);
 

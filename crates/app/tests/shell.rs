@@ -303,3 +303,81 @@ fn clicks_land_correctly_beside_the_outline() {
         assert_eq!(w.shell.editor().head(), at);
     }
 }
+
+/// Only changed parts are drawn again, which must never show.
+#[test]
+fn partial_drawing_matches_drawing_everything() {
+    let mut w = Window::new();
+    let demo = concat!(env!("CARGO_MANIFEST_DIR"), "/../../Resources/demo/Demo.md");
+    w.shell.open(std::path::Path::new(demo)).unwrap();
+    w.shell.paste("```rust\nfn a() {} // Z\u{301}\u{302}\u{303}a\n```\n\n");
+    w.shell.draw(&mut w.painter);
+    let mut seed = 11u64;
+    let mut random = |n: usize| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % n
+    };
+    let (mut drawn, mut rows, mut last) = (0, 0, None);
+    for step in 0..400 {
+        let action = random(16);
+        let length = w.shell.editor().text().len();
+        match action {
+            0..=5 => w.shell.insert(["a", " word", "**", "Å", "<c red>x</c>", "\u{301}"][random(6)]),
+            6 => w.shell.paste("\n\n- [x] done\n\n> quote\n"),
+            7 => w.shell.editor().undo(),
+            8 | 9 => w.shell.scroll(random(500) as f32 - 250.0),
+            10 | 11 => {
+                let mut at = [random(length + 1), random(length + 1)];
+                for at in &mut at {
+                    while !w.shell.editor().text().is_char_boundary(*at) {
+                        *at -= 1;
+                    }
+                }
+                w.shell.editor().select(at[0], if action == 10 { at[0] } else { at[1] });
+                w.shell.editor().reveal_cursor();
+            }
+            12 => {
+                w.shell.mouse_moved(random(1000) as f32, random(700) as f32);
+            }
+            13 => {
+                w.shell.run([Command::Outline, Command::Dark, Command::Source, Command::Find][random(4)]);
+            }
+            _ => {
+                w.click(Target::Menu(random(3)));
+            }
+        }
+        w.shell.draw(&mut w.painter);
+        drawn += 1;
+        rows += w.painter.changed().iter().map(|r| r.len()).sum::<usize>();
+        // A picture may finish loading between the two drawings, so look again.
+        // A row wrongly left alone would stay wrong.
+        let wrong = (0..40).find_map(|_| {
+            let mut whole = Painter::new(1000, 700);
+            w.shell.draw(&mut whole);
+            let (left, right) = (w.painter.pixmap.data(), whole.pixmap.data());
+            let wrong = (0..700).find(|y| left[y * 1000..][..1000] != right[y * 1000..][..1000]);
+            if wrong.is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                w.shell.draw(&mut w.painter);
+            }
+            wrong.is_none().then_some(()).or_else(|| { last = wrong; None })
+        });
+        assert!(wrong.is_some(), "row {last:?} differs after step {step}, action {action}");
+    }
+    assert!(rows < drawn * 700 * 3 / 4, "drew {rows} rows in {drawn} frames");
+}
+
+#[test]
+fn a_letter_redraws_one_line() {
+    let mut w = Window::new();
+    w.shell.paste(&"Some words in a paragraph.\n\n".repeat(30));
+    w.shell.editor().select(4, 4);
+    w.shell.editor().reveal_cursor();
+    w.shell.draw(&mut w.painter);
+    w.shell.insert("s");
+    w.shell.draw(&mut w.painter);
+    let changed = w.painter.changed().to_vec();
+    assert!(changed.iter().map(|r| r.len()).sum::<usize>() < 130, "{changed:?}");
+    w.shell.draw(&mut w.painter);
+    assert!(w.painter.changed().is_empty(), "nothing changed, so nothing is drawn");
+}

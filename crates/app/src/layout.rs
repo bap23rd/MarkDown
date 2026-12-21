@@ -6,6 +6,7 @@
 use std::ops::Range;
 use std::path::PathBuf;
 
+use markdown_core::code;
 use markdown_core::parse::{Align, Container, Content, Image, Marker, Row, RowKind, Side, Style};
 use markdown_core::view::{self, Shown};
 use parley::{
@@ -494,6 +495,24 @@ impl Engine {
         for (range, style) in &shown.styles {
             let style = Style { spacing: style.spacing * s, ..*style };
             apply(&mut builder, range.clone(), style, theme, size * s, mono);
+        }
+        if let RowKind::Code { language } = kind
+            && !self.source_mode
+        {
+            // Leave out the fences, which show while the cursor is inside.
+            let mut inside = 0..shown.text.len();
+            for (range, _) in shown.styles.iter().filter(|(_, style)| style.syntax) {
+                if range.start == inside.start {
+                    inside.start = range.end;
+                } else if range.end == inside.end {
+                    inside.end = range.start;
+                }
+            }
+            for (range, token) in code::highlight(language, &shown.text[inside.clone()]) {
+                let range = range.start + inside.start..range.end + inside.start;
+                let ink = Ink { color: theme.code.of(token), background: None };
+                builder.push(StyleProperty::Brush(ink), range);
+            }
         }
         for (id, ((at, image), (_, (w, h)))) in shown.images.iter().zip(&placed).enumerate() {
             let id = id as u64;
