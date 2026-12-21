@@ -1,0 +1,899 @@
+//! The editor: a document, a selection, a scroll position, and the layouts of
+//! whatever is on screen. Knows nothing about the window, so tests can drive it.
+
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
+use std::path::Path;
+
+use markdown_core::parse::{self, Container, Marker, Row, RowKind};
+use markdown_core::{Author, Document, Edit};
+use parley::{Affinity, Cursor};
+
+use crate::images::Images;
+use crate::layout::{Engine, Float, Rect, RowLayout, TextBox};
+
+/// Text column width, before scaling.
+const COLUMN: f32 = 728.0;
+const MARGIN: f32 = 24.0;
+const TOP: f32 = 40.0;
+
+/// A direction to move the cursor or delete in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Move {
+    Left,
+    Right,
+    WordLeft,
+    WordRight,
+    Up,
+    Down,
+    LineStart,
+    LineEnd,
+    PageUp,
+    PageDown,
+    DocStart,
+    DocEnd,
+}
+
+struct Slot {
+    /// Identifies the row's text and shape, to spot rows an edit left alone.
+    fingerprint: u64,
+    height: f32,
+    layout: Option<RowLayout>,
+}
+
+pub struct Editor {
+    pub doc: Document,
+    pub engine: Engine,
+    pub images: Images,
+    rows: Vec<Row>,
+    slots: Vec<Slot>,
+    /// Top of each row, plus the bottom of the last.
+    tops: Vec<f32>,
+    tops_stale: bool,
+    anchor: usize,
+    head: usize,
+    /// Remembered so moving through short lines keeps its column.
+    column: Option<f32>,
+    /// While the mouse is down, text must not shift under it.
+    pub dragging: bool,
+    pub scroll: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Editor {
+    pub fn new(text: String, engine: Engine, images: Images) -> Self {
+        let mut editor = Self {
+            doc: Document::new(text),
+            engine,
+            images,
+            rows: vec![],
+            slots: vec![],
+            tops: vec![],
+            tops_stale: true,
+            anchor: 0,
+            head: 0,
+            column: None,
+            dragging: false,
+            scroll: 0.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        editor.reparse();
+        editor.head = editor.nearest_stop(0);
+        editor.anchor = editor.head;
+        editor
+    }
+
+    /// Start again with another document, keeping the loaded fonts.
+    pub fn open(&mut self, text: String, path: Option<&Path>) {
+        self.images.set_document(path);
+        self.doc = Document::new(text);
+        self.slots.clear();
+        self.scroll = 0.0;
+        self.dragging = false;
+        self.reparse();
+        let start = self.nearest_stop(0);
+        self.select(start, start);
+    }
+
+    // ---- State -------------------------------------------------------------
+
+    pub fn text(&self) -> &str {
+        self.doc.text()
+    }
+
+    pub fn selection(&self) -> Range<usize> {
+        self.anchor.min(self.head)..self.anchor.max(self.head)
+    }
+
+    pub fn selected_text(&self) -> &str {
+        &self.text()[self.selection()]
+    }
+
+    pub fn head(&self) -> usize {
+        self.head
+    }
+
+    pub fn select(&mut self, anchor: usize, head: usize) {
+        self.anchor = anchor.min(self.text().len());
+        self.head = head.min(self.text().len());
+        self.column = None;
+    }
+
+    pub fn resize(&mut self, width: f32, height: f32) {
+        let before = self.column_width();
+        (self.width, self.height) = (width, height);
+        if self.column_width() != before {
+            self.forget_layouts();
+        }
+    }
+
+    pub fn set_scale(&mut self, scale: f32) {
+        self.engine.scale = scale;
+        self.forget_layouts();
+    }
+
+    pub fn toggle_source(&mut self) {
+        self.engine.source_mode = !self.engine.source_mode;
+        self.slots.clear();
+        self.reparse();
+        self.head = self.nearest_stop(self.head);
+        self.anchor = self.head;
+        self.reveal_cursor();
+    }
+
+    fn forget_layouts(&mut self) {
+        let width = self.column_width();
+        for (slot, row) in self.slots.iter_mut().zip(&self.rows) {
+            slot.layout = None;
+            slot.height = self.engine.estimate(row, width);
+        }
+        self.tops_stale = true;
+    }
+
+    fn column_width(&self) -> f32 {
+        let s = self.engine.scale;
+        (COLUMN * s).min(self.width - 2.0 * MARGIN * s).max(80.0 * s).round()
+    }
+
+    pub fn column_left(&self) -> f32 {
+        ((self.width - self.column_width()) / 2.0).round()
+    }
+
+    // ---- Rows and layouts --------------------------------------------------
+
+    /// Parse again, keeping the layouts of rows that did not change.
+    fn reparse(&mut self) {
+        let text = self.doc.text();
+        let rows =
+            if self.engine.source_mode { parse::parse_source(text) } else { parse::parse(text) };
+        let prints: Vec<u64> = rows.iter().map(|r| fingerprint(text, r)).collect();
+
+        let mut old = std::mem::take(&mut self.slots);
+        let same = |a: &Slot, b: &u64| a.fingerprint == *b;
+        let before = old.iter().zip(&prints).take_while(|(a, b)| same(a, b)).count();
+        let limit = old.len().min(prints.len()) - before;
+        let after = old
+            .iter()
+            .rev()
+            .zip(prints.iter().rev())
+            .take(limit)
+            .take_while(|(a, b)| same(a, b))
+            .count();
+
+        let tail = old.split_off(old.len() - after);
+        old.truncate(before);
+        let width = self.column_width();
+        for i in before..rows.len() - after {
+            let height = self.engine.estimate(&rows[i], width);
+            old.push(Slot { fingerprint: prints[i], height, layout: None });
+        }
+        old.extend(tail);
+        self.slots = old;
+        self.rows = rows;
+        self.tops_stale = true;
+    }
+
+    fn update_tops(&mut self) {
+        if !self.tops_stale {
+            return;
+        }
+        self.tops.clear();
+        let mut y = (TOP * self.engine.scale).round();
+        for slot in &self.slots {
+            self.tops.push(y);
+            y += slot.height;
+        }
+        self.tops.push(y);
+        self.tops_stale = false;
+    }
+
+    /// The selection as it affects row `i`, if it reveals syntax there.
+    fn revealing(&self, i: usize) -> Option<Range<usize>> {
+        let range = &self.rows[i].range;
+        let inside = |p: usize| range.start <= p && p <= range.end;
+        // Only where the cursor is: revealing every selected row would make
+        // the text jump about.
+        inside(self.head).then(|| {
+            let selection = self.selection();
+            selection.start.max(range.start)..selection.end.min(range.end)
+        })
+    }
+
+    /// Lay out row `i` if needed. Returns how much its height changed.
+    fn ensure(&mut self, i: usize) -> f32 {
+        let floats: Vec<Float> = match i.checked_sub(1) {
+            Some(p) => match &self.slots[p].layout {
+                Some(layout) => layout.floats_out.clone(),
+                None => vec![],
+            },
+            None => vec![],
+        };
+        let base = self.rows[i].range.start;
+        let reveal = if self.dragging {
+            self.slots[i].layout.as_ref().and_then(|l| l.revealed.clone())
+        } else {
+            self.revealing(i).map(|r| r.start - base..r.end - base)
+        };
+        if let Some(layout) = &self.slots[i].layout
+            && layout.revealed == reveal
+            && layout.floats_in == floats
+        {
+            return 0.0;
+        }
+        let cursor = reveal.map(|r| r.start + base..r.end + base);
+        let width = self.column_width();
+        let layout = self.engine.row(
+            self.doc.text(),
+            &self.rows[i],
+            cursor,
+            width,
+            floats,
+            &mut self.images,
+        );
+        let slot = &mut self.slots[i];
+        let change = layout.height - slot.height;
+        slot.height = layout.height;
+        slot.layout = Some(layout);
+        self.tops_stale |= change != 0.0;
+        change
+    }
+
+    /// Lay out row `i`, after any earlier row whose floating image may reach it.
+    fn ensure_after_floats(&mut self, i: usize) -> f32 {
+        let mut first = i;
+        for back in (i.saturating_sub(12)..i).rev() {
+            let has_float = self.rows[back].content.iter().flat_map(|c| &c.pieces).any(|p| {
+                matches!(&p.kind, parse::PieceKind::Image(_, image) if image.float.is_some())
+            });
+            if has_float {
+                first = back;
+            }
+        }
+        (first..=i).map(|row| self.ensure(row)).sum()
+    }
+
+    fn row_at_y(&mut self, y: f32) -> usize {
+        self.update_tops();
+        let last = self.rows.len() - 1;
+        self.tops[..=last].partition_point(|top| *top <= y).saturating_sub(1)
+    }
+
+    fn row_of(&self, position: usize) -> usize {
+        self.rows.partition_point(|r| r.range.end < position).min(self.rows.len() - 1)
+    }
+
+    /// Lay out everything on screen and return those rows. Rows found to be
+    /// taller or shorter than estimated above the view do not move the view.
+    pub fn visible(&mut self) -> Range<usize> {
+        self.clamp_scroll();
+        for _ in 0..8 {
+            let first = self.row_at_y(self.scroll);
+            let top = self.tops[first];
+            let change = self.ensure_after_floats(first);
+            if change != 0.0 && top < self.scroll {
+                self.scroll += change;
+            }
+            let mut last = first;
+            self.update_tops();
+            while last + 1 < self.rows.len() && self.tops[last + 1] < self.scroll + self.height {
+                last += 1;
+                self.ensure(last);
+                self.update_tops();
+            }
+            let before = self.scroll;
+            self.clamp_scroll();
+            if self.scroll == before && self.row_at_y(self.scroll) == first {
+                return first..last + 1;
+            }
+        }
+        let first = self.row_at_y(self.scroll);
+        let last = self.row_at_y(self.scroll + self.height);
+        for i in first..=last {
+            self.ensure(i);
+        }
+        self.update_tops();
+        first..last + 1
+    }
+
+    /// Everything needed to draw row `i`: the row, its layout, and its top edge
+    /// on screen.
+    pub fn drawn(&self, i: usize) -> Option<(&Row, &RowLayout, f32)> {
+        let layout = self.slots[i].layout.as_ref()?;
+        Some((&self.rows[i], layout, self.tops[i] - self.scroll))
+    }
+
+    pub fn content_height(&mut self) -> f32 {
+        self.update_tops();
+        self.tops[self.rows.len()] + self.height * 0.4
+    }
+
+    fn clamp_scroll(&mut self) {
+        let limit = (self.content_height() - self.height).max(0.0);
+        self.scroll = self.scroll.clamp(0.0, limit).round();
+    }
+
+    pub fn scroll_by(&mut self, amount: f32) {
+        self.scroll += amount;
+        self.clamp_scroll();
+    }
+
+    // ---- Positions ---------------------------------------------------------
+
+    /// Is this somewhere the cursor can rest?
+    fn is_stop(&self, i: usize) -> bool {
+        self.rows[i].kind != RowKind::Blank { gap: true }
+    }
+
+    /// `position`, or the closest place to it where the cursor can rest.
+    fn nearest_stop(&self, position: usize) -> usize {
+        let i = self.row_of(position);
+        if self.is_stop(i) {
+            return position.max(self.first_position(i));
+        }
+        match (0..i).rev().find(|r| self.is_stop(*r)) {
+            Some(r) => self.rows[r].range.end,
+            None => position,
+        }
+    }
+
+    /// First place to type in a row, after its list or quote prefix.
+    fn first_position(&self, i: usize) -> usize {
+        let row = &self.rows[i];
+        let mut at = row.range.start;
+        for piece in row.content.first().map_or(&[][..], |c| &c.pieces) {
+            if piece.kind != parse::PieceKind::Prefix || piece.range.start != at {
+                break;
+            }
+            at = piece.range.end;
+        }
+        if matches!(row.kind, RowKind::Table { .. }) {
+            at = row.content.first().map_or(at, |c| c.range.start);
+        }
+        at
+    }
+
+    /// The text box holding a source position, and the position's place in it.
+    fn locate(&mut self, position: usize) -> Option<(usize, usize, Cursor)> {
+        let i = self.row_of(position);
+        self.ensure_after_floats(i);
+        let relative = position - self.rows[i].range.start;
+        let layout = self.slots[i].layout.as_ref()?;
+        let distance = |b: &TextBox| {
+            b.range.start.saturating_sub(relative) + relative.saturating_sub(b.range.end)
+        };
+        let (b, text_box) =
+            layout.boxes.iter().enumerate().min_by_key(|(_, b)| distance(b))?;
+        let shown = text_box.shown.to_shown(layout.base + relative);
+        let cursor = Cursor::from_byte_index(&text_box.layout, shown, Affinity::Downstream);
+        Some((i, b, cursor))
+    }
+
+    /// Where the cursor is drawn, in document pixels.
+    pub fn cursor_rect(&mut self) -> Rect {
+        let head = self.head;
+        let line = self.engine.line_height();
+        let left = self.column_left();
+        let Some((i, b, cursor)) = self.locate(head) else {
+            self.update_tops();
+            return Rect { x: left, y: self.tops[self.row_of(head)], w: 1.0, h: line };
+        };
+        self.update_tops();
+        let text_box = &self.slots[i].layout.as_ref().unwrap().boxes[b];
+        let place = cursor.geometry(&text_box.layout, 1.0);
+        let (y0, y1) = (place.y0 as f32, place.y1 as f32);
+        // An empty layout has no line to measure.
+        let height = if y1 > y0 { y1 - y0 } else { line };
+        Rect {
+            x: left + text_box.x + place.x0 as f32,
+            y: self.tops[i] + text_box.y + y0,
+            w: 1.0,
+            h: height,
+        }
+    }
+
+    /// Source position under a point in document pixels.
+    fn position_at(&mut self, x: f32, y: f32) -> usize {
+        let mut i = self.row_at_y(y);
+        if !self.is_stop(i) {
+            let middle = self.tops[i] + self.slots[i].height / 2.0;
+            let below = (i + 1..self.rows.len()).find(|r| self.is_stop(*r));
+            let above = (0..i).rev().find(|r| self.is_stop(*r));
+            i = match (above, below) {
+                (Some(a), Some(b)) => if y < middle { a } else { b },
+                (a, b) => a.or(b).unwrap_or(i),
+            };
+        }
+        self.ensure_after_floats(i);
+        self.update_tops();
+        let (x, y) = (x - self.column_left(), y - self.tops[i]);
+        let start = self.rows[i].range.start;
+        let Some(layout) = &self.slots[i].layout else { return start };
+        let distance = |b: &TextBox| {
+            let dx = (b.area.x - x).max(x - b.area.x - b.area.w).max(0.0);
+            let dy = (b.area.y - y).max(y - b.area.y - b.area.h).max(0.0);
+            dx + dy * 4.0
+        };
+        let nearest = layout.boxes.iter().min_by(|a, b| distance(a).total_cmp(&distance(b)));
+        let Some(text_box) = nearest else { return start };
+        let cursor = Cursor::from_point(&text_box.layout, x - text_box.x, y - text_box.y);
+        start + text_box.shown.to_source(cursor.index()) - layout.base
+    }
+
+    /// The picture under a point in document pixels, as its source position.
+    fn picture_at(&mut self, x: f32, y: f32) -> Option<usize> {
+        let near = self.row_at_y(y);
+        let left = self.column_left();
+        for i in near.saturating_sub(12)..=near {
+            let Some(layout) = &self.slots[i].layout else { continue };
+            for b in &layout.boxes {
+                let (x, y) = (x - left - b.x, y - self.tops[i] - b.y);
+                if let Some(at) = b.pictures.iter().position(|p| p.rect.contains(x, y)) {
+                    let mut images = self.rows[i].content.iter().flat_map(|c| &c.pieces);
+                    let is_image =
+                        |p: &&parse::Piece| matches!(p.kind, parse::PieceKind::Image(..));
+                    return images.by_ref().filter(is_image).nth(at).map(|p| p.range.end);
+                }
+            }
+        }
+        None
+    }
+
+    // ---- Mouse -------------------------------------------------------------
+
+    /// Click or drag at a point on screen.
+    pub fn point(&mut self, x: f32, y: f32, extend: bool) {
+        let y = y + self.scroll;
+        if !extend {
+            if self.toggle_task_at(x, y) {
+                return;
+            }
+            if let Some(position) = self.picture_at(x, y) {
+                return self.select(position, position);
+            }
+        }
+        let head = self.position_at(x, y);
+        self.select(if extend { self.anchor } else { head }, head);
+    }
+
+    pub fn select_word_at(&mut self, x: f32, y: f32) {
+        self.point(x, y, false);
+        let text = self.text();
+        let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '\'';
+        let start = text[..self.head].rfind(|c| !is_word(c)).map_or(0, |i| {
+            i + text[i..].chars().next().map_or(1, char::len_utf8)
+        });
+        let end = text[self.head..].find(|c| !is_word(c)).map_or(text.len(), |i| self.head + i);
+        self.select(start, end);
+    }
+
+    pub fn select_row_at(&mut self, x: f32, y: f32) {
+        self.point(x, y, false);
+        let i = self.row_of(self.head);
+        self.select(self.first_position(i), self.rows[i].range.end);
+    }
+
+    fn toggle_task_at(&mut self, x: f32, y: f32) -> bool {
+        let i = self.row_at_y(y);
+        let Some(Marker::Task(done, range)) = &self.rows[i].marker else { return false };
+        let indent = self.engine.indent(&self.rows[i].containers);
+        let x = x - self.column_left();
+        let size = 26.0 * self.engine.scale;
+        if x < indent - size || x >= indent || y > self.tops[i] + self.engine.line_height() {
+            return false;
+        }
+        let edit = Edit::new(range.start + 1..range.start + 2, if *done { " " } else { "x" });
+        self.doc.seal();
+        self.doc.apply(Author::LOCAL, edit);
+        self.reparse();
+        true
+    }
+
+    // ---- Moving ------------------------------------------------------------
+
+    pub fn go(&mut self, to: Move, extend: bool) {
+        let selection = self.selection();
+        let column = self.column;
+        let head = match to {
+            Move::Left if !extend && !selection.is_empty() => selection.start,
+            Move::Right if !extend && !selection.is_empty() => selection.end,
+            _ => self.target(to),
+        };
+        self.select(if extend { self.anchor } else { head }, head);
+        if matches!(to, Move::Up | Move::Down | Move::PageUp | Move::PageDown) {
+            self.column = column.or(self.column);
+        }
+        self.doc.seal();
+        self.reveal_cursor();
+    }
+
+    fn target(&mut self, to: Move) -> usize {
+        match to {
+            Move::Left | Move::Right | Move::WordLeft | Move::WordRight => self.sideways(to),
+            Move::Up => self.vertical(-1.0),
+            Move::Down => self.vertical(1.0),
+            Move::PageUp => self.vertical(-self.height * 0.85),
+            Move::PageDown => self.vertical(self.height * 0.85),
+            Move::DocStart => self.nearest_stop(0),
+            Move::DocEnd => self.nearest_stop(self.text().len()),
+            Move::LineStart | Move::LineEnd => {
+                let Some((i, b, cursor)) = self.locate(self.head) else { return self.head };
+                let layout = self.slots[i].layout.as_ref().unwrap();
+                let text_box = &layout.boxes[b];
+                let place = cursor.geometry(&text_box.layout, 1.0);
+                let y = ((place.y0 + place.y1) / 2.0) as f32;
+                let x = if to == Move::LineStart { -1.0 } else { 1e6 };
+                let index = Cursor::from_point(&text_box.layout, x, y).index();
+                self.rows[i].range.start + text_box.shown.to_source(index) - layout.base
+            }
+        }
+    }
+
+    fn sideways(&mut self, to: Move) -> usize {
+        let forward = matches!(to, Move::Right | Move::WordRight);
+        let head = self.head;
+        let Some((i, b, cursor)) = self.locate(head) else {
+            return self.neighbour(self.row_of(head), forward);
+        };
+        let start = self.rows[i].range.start;
+        let slot = self.slots[i].layout.as_ref().unwrap();
+        let text_box = &slot.boxes[b];
+        let mut next = cursor;
+        loop {
+            let from = next.index();
+            next = match to {
+                Move::Left => next.previous_visual(&text_box.layout),
+                Move::Right => next.next_visual(&text_box.layout),
+                Move::WordLeft => next.previous_logical_word(&text_box.layout),
+                _ => next.next_logical_word(&text_box.layout),
+            };
+            if next.index() == from {
+                break;
+            }
+            // Skip steps that only cross hidden syntax.
+            let position = start + text_box.shown.to_source(next.index()) - slot.base;
+            if position != head {
+                return position;
+            }
+        }
+        // Out of this box: the next cell, or the next row.
+        let other = if forward { b + 1 } else { b.wrapping_sub(1) };
+        if let Some(cell) = slot.boxes.get(other) {
+            return start + if forward { cell.range.start } else { cell.range.end };
+        }
+        self.neighbour(i, forward)
+    }
+
+    /// Nearest end of the next row the cursor can rest in.
+    fn neighbour(&self, i: usize, forward: bool) -> usize {
+        if forward {
+            (i + 1..self.rows.len())
+                .find(|r| self.is_stop(*r))
+                .map_or(self.head, |r| self.first_position(r))
+        } else {
+            (0..i).rev().find(|r| self.is_stop(*r)).map_or(self.head, |r| match self.rows[r].kind {
+                RowKind::Table { .. } => self.rows[r].content.last().map_or(0, |c| c.range.end),
+                _ => self.rows[r].range.end,
+            })
+        }
+    }
+
+    /// Move by lines (`amount` of ±1) or by a distance.
+    fn vertical(&mut self, amount: f32) -> usize {
+        let from = self.cursor_rect();
+        let x = *self.column.get_or_insert(from.x);
+        let (step, down) = (4.0 * self.engine.scale, amount > 0.0);
+        let mut y = if amount.abs() > 1.0 {
+            from.y + from.h / 2.0 + amount
+        } else if down {
+            from.y + from.h + 1.0
+        } else {
+            from.y - 1.0
+        };
+        let original = self.head;
+        let column = self.column;
+        let mut result = original;
+        while y > 0.0 && y < self.content_height() {
+            let position = self.position_at(x, y);
+            self.head = position;
+            let to = self.cursor_rect();
+            self.head = original;
+            let moved = if down { to.y > from.y + 1.0 } else { to.y < from.y - 1.0 };
+            if position != original && moved {
+                result = position;
+                break;
+            }
+            y += if down { step } else { -step };
+        }
+        self.column = column;
+        if result == original {
+            // Nothing further that way: finish at the very start or end.
+            result = self.nearest_stop(if down { self.text().len() } else { 0 });
+        }
+        result
+    }
+
+    /// Scroll just enough to show the cursor.
+    pub fn reveal_cursor(&mut self) {
+        for _ in 0..3 {
+            let cursor = self.cursor_rect();
+            let margin = (self.engine.line_height() * 1.5).min(self.height / 4.0);
+            let before = self.scroll;
+            if cursor.y - margin < self.scroll {
+                self.scroll = cursor.y - margin;
+            } else if cursor.y + cursor.h + margin > self.scroll + self.height {
+                self.scroll = cursor.y + cursor.h + margin - self.height;
+            }
+            self.visible();
+            if (self.scroll - before).abs() < 1.0 {
+                break;
+            }
+        }
+    }
+
+    // ---- Editing -----------------------------------------------------------
+
+    fn edit(&mut self, edits: Vec<Edit>, anchor: usize, head: usize) {
+        match <[Edit; 1]>::try_from(edits) {
+            Ok([edit]) => self.doc.apply(Author::LOCAL, edit),
+            Err(edits) => self.doc.apply_all(Author::LOCAL, edits),
+        }
+        self.reparse();
+        self.select(anchor, head);
+        self.reveal_cursor();
+    }
+
+    pub fn replace(&mut self, range: Range<usize>, insert: &str) {
+        let head = range.start + insert.len();
+        self.edit(vec![Edit::new(range, insert)], head, head);
+    }
+
+    pub fn insert(&mut self, text: &str) {
+        self.replace(self.selection(), text);
+    }
+
+    /// Paste, as its own undo step.
+    pub fn paste(&mut self, text: &str) {
+        self.doc.seal();
+        let text = text.replace("\r\n", "\n");
+        if matches!(self.rows[self.row_of(self.head)].kind, RowKind::Table { .. }) {
+            // A line break would end the table.
+            self.insert(text.trim_end().replace('\n', "<br>").as_str());
+        } else {
+            self.insert(&text);
+        }
+        self.doc.seal();
+    }
+
+    pub fn delete(&mut self, to: Move) {
+        if !self.selection().is_empty() {
+            self.doc.seal();
+            return self.replace(self.selection(), "");
+        }
+        let head = self.head;
+        let i = self.row_of(head);
+        let row = &self.rows[i];
+        if matches!(to, Move::Left | Move::WordLeft) && !self.engine.source_mode {
+            let first = self.first_position(i);
+            if head == first && first > row.range.start && row.content.len() == 1 {
+                // At the start of a list item or quote: remove its prefix.
+                return self.replace(row.range.start..first, "");
+            }
+        }
+        let target = self.target(to);
+        // A table's structure is not editable by backspacing out of a cell.
+        let cell = |p: usize| {
+            let row = &self.rows[self.row_of(p)];
+            let table = matches!(row.kind, RowKind::Table { .. });
+            table.then(|| {
+                row.content.iter().position(|c| c.range.start <= p && p <= c.range.end)
+                    .map(|c| (row.range.start, c))
+            })
+        };
+        if cell(head) != cell(target) {
+            return;
+        }
+        self.replace(head.min(target)..head.max(target), "");
+    }
+
+    /// Enter: a new paragraph, list item, quote line or line of code.
+    pub fn enter(&mut self) {
+        self.doc.seal();
+        if self.engine.source_mode {
+            return self.insert("\n");
+        }
+        if !self.selection().is_empty() {
+            self.replace(self.selection(), "");
+        }
+        let head = self.head;
+        let row = &self.rows[self.row_of(head)];
+        let text = self.doc.text();
+        let line_start = text[..head].rfind('\n').map_or(0, |i| i + 1);
+        let quotes: String = {
+            let line = &text[row.range.clone()];
+            let end = line.find(|c: char| c != '>' && c != ' ').unwrap_or(line.len());
+            line[..end].to_owned()
+        };
+        match &row.kind {
+            RowKind::Table { .. } => {
+                let next = self.vertical(1.0);
+                self.select(next, next);
+                self.reveal_cursor();
+            }
+            RowKind::Code { .. } => {
+                // Keep the indentation of the line above.
+                let line = &text[line_start..head];
+                let indent = line.len() - line.trim_start_matches([' ', '\t', '>']).len();
+                let insert = format!("\n{}", &line[..indent]);
+                self.insert(&insert);
+            }
+            RowKind::Raw => self.insert("\n"),
+            _ if row.marker.is_some() => {
+                let first = self.first_position(self.row_of(head));
+                if row.range.end == first {
+                    // Enter on an empty item ends the list.
+                    return self.replace(row.range.start..first, "");
+                }
+                let prefix = &text[row.range.start..first];
+                let next = match row.marker.as_ref().unwrap() {
+                    Marker::Number(n) => {
+                        prefix.replacen(&n.to_string(), &(n + 1).to_string(), 1)
+                    }
+                    Marker::Task(true, _) => prefix.replace("[x]", "[ ]").replace("[X]", "[ ]"),
+                    _ => prefix.to_owned(),
+                };
+                self.insert(&format!("\n{next}"));
+            }
+            _ if row.containers.contains(&Container::Quote) => {
+                if row.range.end == self.first_position(self.row_of(head)) {
+                    return self.replace(row.range.clone(), "");
+                }
+                self.insert(&format!("\n{}\n{quotes}", quotes.trim_end()));
+            }
+            _ => self.insert("\n\n"),
+        }
+    }
+
+    /// Shift+Enter: a line break inside the same block.
+    pub fn line_break(&mut self) {
+        self.doc.seal();
+        let row = &self.rows[self.row_of(self.head)];
+        let insert = match row.kind {
+            _ if self.engine.source_mode => "\n",
+            RowKind::Paragraph | RowKind::Table { .. } => "<br>",
+            _ => return self.enter(),
+        };
+        self.insert(insert);
+    }
+
+    /// Tab: next cell, deeper list item, or spaces.
+    pub fn tab(&mut self, back: bool) {
+        let head = self.head;
+        let i = self.row_of(head);
+        let row = &self.rows[i];
+        if matches!(row.kind, RowKind::Table { .. }) {
+            let cell = row.content.iter().rposition(|c| c.range.start <= head).unwrap_or(0);
+            let next = if back { cell.checked_sub(1) } else { Some(cell + 1) };
+            if let Some(content) = next.and_then(|n| row.content.get(n)) {
+                self.select(content.range.start, content.range.end);
+                self.reveal_cursor();
+            }
+            return;
+        }
+        if row.marker.is_none() || self.engine.source_mode {
+            if !back {
+                self.insert("    ");
+            }
+            return;
+        }
+        self.doc.seal();
+        let start = row.range.start;
+        // Nesting needs the width of the marker above, such as "- " or "10. ".
+        let width = if matches!(row.marker, Some(Marker::Number(_))) { 3 } else { 2 };
+        if back {
+            let line = &self.text()[start..];
+            let spaces = line.bytes().take_while(|b| *b == b' ').count().min(width);
+            if spaces > 0 {
+                let edit = Edit::new(start..start + spaces, "");
+                self.edit(vec![edit], self.anchor - spaces, head - spaces);
+            }
+        } else {
+            let edit = Edit::new(start..start, " ".repeat(width));
+            self.edit(vec![edit], self.anchor + width, head + width);
+        }
+    }
+
+    /// Wrap the selection in `mark`, such as `**`, or unwrap it.
+    pub fn toggle_mark(&mut self, mark: &str) {
+        self.doc.seal();
+        let Range { start, end } = self.selection();
+        let n = mark.len();
+        let text = self.text();
+        // With a single `*`, make sure we are not looking at half of a `**`.
+        let run = |s: &str, back: bool| {
+            let c = mark.as_bytes()[0];
+            if back {
+                s.bytes().rev().take_while(|b| *b == c).count()
+            } else {
+                s.bytes().take_while(|b| *b == c).count()
+            }
+        };
+        let wrapped = |count: usize| count == n || count == 3;
+        let marked = wrapped(run(&text[..start], true)) && wrapped(run(&text[end..], false));
+        if marked {
+            let edits = vec![Edit::new(end..end + n, ""), Edit::new(start - n..start, "")];
+            self.edit(edits, start - n, end - n);
+        } else {
+            let edits = vec![Edit::new(end..end, mark), Edit::new(start..start, mark)];
+            self.edit(edits, start + n, end + n);
+        }
+        self.doc.seal();
+    }
+
+    pub fn undo(&mut self) {
+        if let Some(at) = self.doc.undo(Author::LOCAL) {
+            self.after_history(at);
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if let Some(at) = self.doc.redo(Author::LOCAL) {
+            self.after_history(at);
+        }
+    }
+
+    fn after_history(&mut self, at: usize) {
+        self.reparse();
+        let at = self.nearest_stop(at);
+        self.select(at, at);
+        self.reveal_cursor();
+    }
+
+    pub fn select_all(&mut self) {
+        let end = self.text().len();
+        self.select(0, end);
+    }
+}
+
+fn fingerprint(text: &str, row: &Row) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text[row.range.clone()].hash(&mut hasher);
+    row.containers.hash(&mut hasher);
+    std::mem::discriminant(&row.kind).hash(&mut hasher);
+    match &row.kind {
+        RowKind::Blank { gap } => gap.hash(&mut hasher),
+        RowKind::Heading(level) => level.hash(&mut hasher),
+        _ => {}
+    }
+    if let Some(Marker::Number(n)) = row.marker {
+        n.hash(&mut hasher);
+    }
+    // How it parsed can depend on link definitions elsewhere.
+    for content in &row.content {
+        (content.pieces.len(), content.elements.len()).hash(&mut hasher);
+    }
+    // The first heading has no space above it.
+    (row.range.start == 0).hash(&mut hasher);
+    hasher.finish()
+}

@@ -1,0 +1,584 @@
+//! Lays out one row: fonts, line breaking, images, tables.
+//!
+//! Everything is measured from the row's own top and first byte, so a layout
+//! stays valid when the text above it changes.
+
+use std::ops::Range;
+use std::path::PathBuf;
+
+use markdown_core::parse::{Align, Container, Content, Image, Marker, Row, RowKind, Side, Style};
+use markdown_core::view::{self, Shown};
+use parley::{
+    Alignment, AlignmentOptions, FloatedBox, FontContext, FontFamily, FontStyle, FontWeight,
+    InlineBox, Layout, LayoutContext, LineHeight, PositionedLayoutItem, StyleProperty, VerticalAlign,
+    YieldData,
+};
+
+use crate::images::Images;
+use crate::theme::{self, Color, Theme};
+
+const FONT_CONTENT: &str = "Georgia, 'Segoe UI', serif";
+const FONT_MONO: &str = "'Cascadia Code', Consolas, monospace";
+
+const TEXT_SIZE: f32 = 16.0;
+const CODE_SIZE: f32 = 13.5;
+const LINE_HEIGHT: f32 = 1.7;
+/// Text narrower than this beside an image moves below it instead.
+const MIN_WRAP_WIDTH: f32 = 140.0;
+const IMAGE_MARGIN: f32 = 14.0;
+
+/// Paint for a run of text.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Ink {
+    pub color: Color,
+    pub background: Option<Color>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}
+
+/// A floating image still taking up space, relative to the current row's top.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Float {
+    side: Side,
+    width: f32,
+    top: f32,
+    bottom: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Picture {
+    pub rect: Rect,
+    pub path: Option<PathBuf>,
+    pub alt: String,
+}
+
+/// One block of flowing text. Tables have one per cell.
+pub struct TextBox {
+    pub x: f32,
+    pub y: f32,
+    /// Area that clicks belong to: the whole cell, in tables.
+    pub area: Rect,
+    pub shown: Shown,
+    pub layout: Layout<Ink>,
+    pub pictures: Vec<Picture>,
+    /// Source range, relative to the row.
+    pub range: Range<usize>,
+}
+
+pub struct RowLayout {
+    /// Where the row started in the source when this was laid out. Positions in
+    /// each box's `shown` count from there.
+    pub base: usize,
+    pub height: f32,
+    pub boxes: Vec<TextBox>,
+    /// Column edges and row edges of a table.
+    pub grid: Option<(Vec<f32>, Vec<f32>)>,
+    /// Left edge of the row's text.
+    pub indent: f32,
+    pub floats_in: Vec<Float>,
+    pub floats_out: Vec<Float>,
+    /// The selection this was laid out for, which decides revealed syntax.
+    pub revealed: Option<Range<usize>>,
+}
+
+pub struct Engine {
+    fonts: FontContext,
+    context: LayoutContext<Ink>,
+    pub scale: f32,
+    pub theme: Theme,
+    /// Every line in a fixed-width font, for the source view.
+    pub source_mode: bool,
+}
+
+struct Flow<'a> {
+    kind: &'a RowKind,
+    width: f32,
+    align: Align,
+    header: bool,
+    floats: &'a [Float],
+}
+
+impl Engine {
+    pub fn new(scale: f32) -> Self {
+        Self {
+            fonts: FontContext::new(),
+            context: LayoutContext::new(),
+            scale,
+            theme: theme::LIGHT,
+            source_mode: false,
+        }
+    }
+
+    /// Width of the quote bars and list indents to the left of a row.
+    pub fn indent(&self, containers: &[Container]) -> f32 {
+        let widths = containers.iter().map(|c| match c {
+            Container::Quote => 19.0,
+            Container::Item => 26.0,
+        });
+        widths.sum::<f32>() * self.scale
+    }
+
+    pub fn line_height(&self) -> f32 {
+        (TEXT_SIZE * LINE_HEIGHT * self.scale).round()
+    }
+
+    /// Rough height for a row that has not been laid out yet.
+    pub fn estimate(&self, row: &Row, width: f32) -> f32 {
+        let line = self.line_height();
+        let length = row.range.len() as f32;
+        let per_line = (width / (7.6 * self.scale)).max(10.0);
+        match &row.kind {
+            _ if self.source_mode => line * (length / per_line).ceil().max(1.0),
+            RowKind::Blank { gap: true } => self.gap(),
+            RowKind::Table { align } => {
+                let rows = row.content.len() / align.len().max(1);
+                rows as f32 * line * 1.3
+            }
+            // Lines are counted from length: near enough until it is seen.
+            RowKind::Code { .. } => line * (length / 38.0).ceil() + 24.0 * self.scale,
+            RowKind::Heading(_) => line * 1.7,
+            _ => line * (length / per_line).ceil().max(1.0),
+        }
+    }
+
+    fn gap(&self) -> f32 {
+        (12.0 * self.scale).round()
+    }
+
+    /// `text` is the whole document; `cursor` is the selection within this row.
+    pub fn row(
+        &mut self,
+        text: &str,
+        row: &Row,
+        cursor: Option<Range<usize>>,
+        width: f32,
+        floats_in: Vec<Float>,
+        images: &mut Images,
+    ) -> RowLayout {
+        let s = self.scale;
+        let base = row.range.start;
+        let relative = cursor.clone().map(|c| c.start - base..c.end - base);
+        let mut out = RowLayout {
+            base,
+            height: 0.0,
+            boxes: vec![],
+            grid: None,
+            indent: self.indent(&row.containers),
+            floats_in: floats_in.clone(),
+            floats_out: vec![],
+            revealed: relative,
+        };
+        let mut floats = floats_in;
+        let inner = (width - out.indent).max(40.0 * s);
+
+        match &row.kind {
+            RowKind::Blank { gap: true } if !self.source_mode => {
+                out.height = self.gap();
+            }
+            RowKind::Table { align } => {
+                let top = clear(&mut floats);
+                self.table(text, row, align, cursor, inner, top, images, &mut out);
+            }
+            kind => {
+                let boxed = matches!(kind, RowKind::Code { .. });
+                let (pad_x, pad_y) = if boxed { (14.0 * s, 11.0 * s) } else { (0.0, 0.0) };
+                let above = match kind {
+                    RowKind::Heading(1 | 2) if base > 0 => 12.0 * s,
+                    RowKind::Heading(_) if base > 0 => 6.0 * s,
+                    _ => 0.0,
+                };
+                let top = above + if boxed { clear(&mut floats) } else { 0.0 };
+                let shifted: Vec<Float> = floats
+                    .iter()
+                    .map(|f| Float { top: f.top - top, bottom: f.bottom - top, ..*f })
+                    .collect();
+                let flow = Flow {
+                    kind,
+                    width: inner - 2.0 * pad_x,
+                    align: Align::Left,
+                    header: false,
+                    floats: &shifted,
+                };
+                let (mut text_box, height, added) =
+                    self.flow(text, &row.content[0], cursor, flow, images);
+                text_box.x = out.indent + pad_x;
+                text_box.y = top + pad_y;
+                let below = if *kind == RowKind::Heading(1) { 5.0 * s } else { 0.0 };
+                out.height = (top + height + 2.0 * pad_y + below).round();
+                text_box.area = Rect { x: 0.0, y: 0.0, w: width, h: out.height };
+                text_box.range = 0..row.range.len();
+                floats.extend(
+                    added.iter().map(|f| Float { top: f.top + top, bottom: f.bottom + top, ..*f }),
+                );
+                out.boxes.push(text_box);
+            }
+        }
+        out.floats_out = floats
+            .into_iter()
+            .filter(|f| f.bottom > out.height)
+            .map(|f| Float { top: f.top - out.height, bottom: f.bottom - out.height, ..f })
+            .collect();
+        out
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn table(
+        &mut self,
+        text: &str,
+        row: &Row,
+        align: &[Align],
+        cursor: Option<Range<usize>>,
+        width: f32,
+        top: f32,
+        images: &mut Images,
+        out: &mut RowLayout,
+    ) {
+        let s = self.scale;
+        let columns = align.len().max(1);
+        let (pad_x, pad_y) = (11.0 * s, 5.0 * s);
+        // Reveal syntax only in the cell being edited, not the whole table.
+        let cell_cursor = |c: &Content| {
+            cursor.clone().filter(|r| r.end >= c.range.start && r.start <= c.range.end)
+        };
+
+        // Share the width by content, but never below what the longest word
+        // needs while there is room.
+        let mut widest = vec![0f32; columns];
+        let mut narrowest = vec![0f32; columns];
+        for (i, content) in row.content.iter().enumerate() {
+            let shown = view::show(text, content, None);
+            let layout =
+                self.build(&shown, &RowKind::Paragraph, i < columns, f32::INFINITY, images).0;
+            let measured = layout.calculate_content_widths();
+            let column = i % columns;
+            widest[column] = widest[column].max(measured.max + 2.0 * pad_x + 1.0);
+            narrowest[column] = narrowest[column].max(measured.min + 2.0 * pad_x + 1.0);
+        }
+        let total: f32 = widest.iter().sum();
+        let least: f32 = narrowest.iter().sum();
+        let widths: Vec<f32> = if total <= width {
+            widest.iter().map(|w| w * width / total).collect()
+        } else if least < width {
+            // Columns that need less than an equal share get what they need;
+            // the rest divide what remains.
+            let mut order: Vec<usize> = (0..columns).collect();
+            order.sort_by(|a, b| widest[*a].total_cmp(&widest[*b]));
+            let mut widths = vec![0.0; columns];
+            let mut left = width;
+            let mut reserved = least;
+            for (done, c) in order.into_iter().enumerate() {
+                reserved -= narrowest[c];
+                let share = left / (columns - done) as f32;
+                let most = (left - reserved).max(narrowest[c]);
+                let last = done + 1 == columns;
+                widths[c] = if last { left } else { widest[c].min(share.max(narrowest[c])).min(most) };
+                left -= widths[c];
+            }
+            widths
+        } else {
+            vec![width / columns as f32; columns]
+        };
+
+        let mut xs = vec![out.indent];
+        for w in &widths {
+            xs.push((xs[xs.len() - 1] + w).round());
+        }
+        let mut ys = vec![top];
+        for (r, cells) in row.content.chunks(columns).enumerate() {
+            let y = ys[r];
+            let mut tallest = self.line_height();
+            let first = out.boxes.len();
+            for (c, content) in cells.iter().enumerate() {
+                let flow = Flow {
+                    kind: &RowKind::Paragraph,
+                    width: (xs[c + 1] - xs[c] - 2.0 * pad_x).max(20.0 * s),
+                    align: align.get(c).copied().unwrap_or(Align::Left),
+                    header: r == 0,
+                    floats: &[],
+                };
+                let (mut cell, height, _) =
+                    self.flow(text, content, cell_cursor(content), flow, images);
+                cell.x = xs[c] + pad_x;
+                cell.y = y + pad_y;
+                cell.range =
+                    content.range.start - row.range.start..content.range.end - row.range.start;
+                tallest = tallest.max(height);
+                out.boxes.push(cell);
+            }
+            let bottom = (y + tallest + 2.0 * pad_y).round();
+            for (c, cell) in out.boxes[first..].iter_mut().enumerate() {
+                cell.area = Rect { x: xs[c], y, w: xs[c + 1] - xs[c], h: bottom - y };
+            }
+            ys.push(bottom);
+        }
+        out.height = ys[ys.len() - 1] + 1.0;
+        out.grid = Some((xs, ys));
+    }
+
+    /// Lay out text around `flow.floats`. Returns the height and any floating
+    /// images it introduced.
+    fn flow(
+        &mut self,
+        text: &str,
+        content: &Content,
+        cursor: Option<Range<usize>>,
+        flow: Flow<'_>,
+        images: &mut Images,
+    ) -> (TextBox, f32, Vec<Float>) {
+        let s = self.scale;
+        let shown = view::show(text, content, cursor);
+        let (mut layout, placed) =
+            self.build(&shown, flow.kind, flow.header, flow.width, images);
+
+        let alignment = match flow.align {
+            Align::Left => Alignment::Start,
+            Align::Center => Alignment::Center,
+            Align::Right => Alignment::End,
+        };
+        layout.set_alignment(alignment, AlignmentOptions::default());
+
+        let mut floats = flow.floats.to_vec();
+        let mut added = vec![];
+        let mut pictures: Vec<Picture> = vec![];
+        let floating = placed.iter().any(|(image, _)| image.float.is_some());
+
+        if floats.is_empty() && !floating {
+            layout.break_all_lines(Some(flow.width));
+        } else {
+            let mut lines = layout.break_lines();
+            lines.state_mut().set_layout_max_advance(flow.width);
+            loop {
+                let mut y = lines.state().line_y() as f32;
+                let (mut left, mut right) = insets(&floats, y);
+                // Too narrow to read: drop below whichever image ends first.
+                while (left > 0.0 || right > 0.0)
+                    && flow.width - left - right < MIN_WRAP_WIDTH * s
+                {
+                    let next = floats
+                        .iter()
+                        .filter(|f| f.top <= y && f.bottom > y)
+                        .map(|f| f.bottom)
+                        .fold(f32::INFINITY, f32::min);
+                    y = next.ceil();
+                    (left, right) = insets(&floats, y);
+                    lines.state_mut().set_line_y(f64::from(y));
+                }
+                lines.state_mut().set_line_x(left);
+                lines.state_mut().set_line_max_advance(flow.width - left - right);
+                match lines.break_next() {
+                    Some(YieldData::LineBreak(_)) => {}
+                    Some(YieldData::FloatedBox(found)) => {
+                        let (image, (w, h)) = &placed[found.id as usize];
+                        let side = image.float.unwrap_or(Side::Left);
+                        let margin = IMAGE_MARGIN * s;
+                        // Beside text already on this line there may be no room,
+                        // so start under it.
+                        let top = if found.advance + w + margin > flow.width - left - right {
+                            y + self.line_height()
+                        } else {
+                            y
+                        };
+                        let (l, r) = insets(&floats, top);
+                        let x = match side {
+                            Side::Left => l,
+                            Side::Right => flow.width - r - w,
+                        };
+                        let offset = 6.0 * s;
+                        let float = Float {
+                            side,
+                            width: w + margin + if side == Side::Left { l } else { r },
+                            top,
+                            bottom: top + h + offset + 4.0 * s,
+                        };
+                        floats.push(float);
+                        added.push(float);
+                        let rect = Rect { x, y: top + offset, w: *w, h: *h };
+                        pictures.push(images.picture(image, rect));
+                    }
+                    // Only happens with a height limit, which is never set.
+                    Some(YieldData::MaxHeightExceeded(_)) | None => break,
+                }
+            }
+            lines.finish();
+        }
+        let mut height = 0f32;
+        for line in layout.lines() {
+            height = height.max(line.metrics().block_max_coord);
+            for item in line.items() {
+                if let PositionedLayoutItem::InlineBox(b) = item {
+                    let rect = Rect { x: b.x, y: b.y, w: b.width, h: b.height };
+                    pictures.push(images.picture(&placed[b.id as usize].0, rect));
+                }
+            }
+        }
+        // Nothing but a floating image: the next row starts beside it.
+        if shown.text.is_empty() && !added.is_empty() {
+            height = 0.0;
+        }
+        let text_box = TextBox {
+            x: 0.0,
+            y: 0.0,
+            area: Rect::default(),
+            shown,
+            layout,
+            pictures,
+            range: 0..0,
+        };
+        (text_box, height, added)
+    }
+
+    /// Shape the text. Also returns each image with its size on screen.
+    fn build(
+        &mut self,
+        shown: &Shown,
+        kind: &RowKind,
+        header: bool,
+        width: f32,
+        images: &mut Images,
+    ) -> (Layout<Ink>, Vec<(Image, (f32, f32))>) {
+        let s = self.scale;
+        let mono = self.source_mode || matches!(kind, RowKind::Code { .. } | RowKind::Raw);
+        let size = match kind {
+            _ if mono => CODE_SIZE,
+            RowKind::Heading(1) => TEXT_SIZE * 1.9,
+            RowKind::Heading(2) => TEXT_SIZE * 1.5,
+            RowKind::Heading(3) => TEXT_SIZE * 1.2,
+            _ => TEXT_SIZE,
+        };
+        let heading = matches!(kind, RowKind::Heading(_));
+        let line_height = if heading { 1.35 } else { LINE_HEIGHT };
+        let theme = self.theme;
+
+        let mut placed = vec![];
+        for (_, image) in &shown.images {
+            placed.push((image.clone(), images.size(image, width, s)));
+        }
+
+        let mut builder =
+            self.context.ranged_builder(&mut self.fonts, &shown.text, 1.0, true);
+        let family = if mono { FONT_MONO } else { FONT_CONTENT };
+        builder.push_default(StyleProperty::FontFamily(FontFamily::from(family)));
+        builder.push_default(StyleProperty::FontSize(size * s));
+        builder.push_default(LineHeight::Absolute((size * line_height * s).round()));
+        builder.push_default(StyleProperty::Brush(Ink { color: theme.text, background: None }));
+        if heading || header {
+            builder.push_default(FontWeight::SEMI_BOLD);
+        }
+        for (range, style) in &shown.styles {
+            apply(&mut builder, range.clone(), *style, theme, size * s, mono);
+        }
+        for (id, ((at, image), (_, (w, h)))) in shown.images.iter().zip(&placed).enumerate() {
+            let id = id as u64;
+            if image.float.is_some() {
+                builder.push_floated_box(FloatedBox { id, index: *at });
+            } else {
+                builder.push_inline_box(InlineBox {
+                    id,
+                    index: *at,
+                    width: *w,
+                    height: *h,
+                    baseline: None,
+                    vertical_align: VerticalAlign::default(),
+                });
+            }
+        }
+        (builder.build(&shown.text), placed)
+    }
+
+    /// A single line of interface text.
+    pub fn label(&mut self, text: &str, size: f32, color: Color) -> Layout<Ink> {
+        let mut builder = self.context.ranged_builder(&mut self.fonts, text, 1.0, true);
+        builder.push_default(StyleProperty::FontFamily(FontFamily::from("'Segoe UI', sans-serif")));
+        builder.push_default(StyleProperty::FontSize(size * self.scale));
+        builder.push_default(StyleProperty::Brush(Ink { color, background: None }));
+        let mut layout = builder.build(text);
+        layout.break_all_lines(None);
+        layout
+    }
+
+    /// What to draw beside a list item.
+    pub fn marker(&mut self, marker: &Marker) -> Option<Layout<Ink>> {
+        let text = match marker {
+            Marker::Bullet => "•".to_owned(),
+            Marker::Number(n) => format!("{n}."),
+            Marker::Task(..) => return None,
+        };
+        let color = self.theme.muted;
+        Some(self.label(&text, 15.0, color))
+    }
+}
+
+fn apply(
+    builder: &mut parley::RangedBuilder<'_, Ink>,
+    range: Range<usize>,
+    style: Style,
+    theme: Theme,
+    size: f32,
+    mono: bool,
+) {
+    let mut ink = Ink { color: theme.text, background: None };
+    if style.bold {
+        builder.push(FontWeight::BOLD, range.clone());
+    }
+    if style.italic {
+        builder.push(FontStyle::Italic, range.clone());
+    }
+    if style.strike {
+        builder.push(StyleProperty::Strikethrough(true), range.clone());
+    }
+    if style.underline {
+        builder.push(StyleProperty::Underline(true), range.clone());
+    }
+    if style.spacing != 0.0 {
+        builder.push(StyleProperty::LetterSpacing(style.spacing), range.clone());
+    }
+    if style.link {
+        ink.color = theme.link;
+    }
+    if let Some([r, g, b]) = style.color {
+        ink.color = Color::rgb(r, g, b);
+    }
+    if style.syntax {
+        ink.color = theme.muted;
+    }
+    if style.mark {
+        ink.background = Some(theme.mark);
+    }
+    if style.code && !mono {
+        builder.push(StyleProperty::FontFamily(FontFamily::from(FONT_MONO)), range.clone());
+        builder.push(StyleProperty::FontSize(size * 0.86), range.clone());
+        ink.background = Some(theme.panel);
+    }
+    builder.push(StyleProperty::Brush(ink), range);
+}
+
+/// Width taken on each side at height `y`.
+fn insets(floats: &[Float], y: f32) -> (f32, f32) {
+    let (mut left, mut right) = (0f32, 0f32);
+    for f in floats.iter().filter(|f| f.top <= y + 0.5 && f.bottom > y + 0.5) {
+        match f.side {
+            Side::Left => left = left.max(f.width),
+            Side::Right => right = right.max(f.width),
+        }
+    }
+    (left, right)
+}
+
+/// Height needed to get below every float, which then no longer matter.
+fn clear(floats: &mut Vec<Float>) -> f32 {
+    let bottom = floats.iter().map(|f| f.bottom).fold(0.0, f32::max);
+    floats.clear();
+    bottom.ceil()
+}
