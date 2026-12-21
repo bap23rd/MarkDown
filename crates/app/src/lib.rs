@@ -6,6 +6,7 @@ pub mod field;
 pub mod file;
 pub mod find;
 pub mod images;
+pub mod install;
 pub mod layout;
 pub mod paint;
 pub mod settings;

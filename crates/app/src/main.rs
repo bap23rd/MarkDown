@@ -1,8 +1,11 @@
 //! The window: turns input into editor commands and shows the result.
 #![windows_subsystem = "windows"]
 
+mod setup;
+
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,24 +20,30 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
-use winit::window::{CursorIcon, Theme, Window, WindowId};
+use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+use winit::window::{CursorIcon, Icon, Theme, Window, WindowId};
 
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const BLINK: Duration = Duration::from_millis(530);
 
-fn main() {
+fn main() -> ExitCode {
     let started = Instant::now();
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(code) = setup::run(&arguments) {
+        return code;
+    }
     let event_loop = EventLoop::with_user_event().build().expect("a desktop to run on");
     let mut app = App {
         started,
         proxy: event_loop.create_proxy(),
-        open_first: std::env::args_os().skip(1).map(PathBuf::from).collect(),
+        open_first: arguments.into_iter().map(PathBuf::from).collect(),
         timing: std::env::var_os("MARKDOWN_TIMING").is_some(),
         window: None,
     };
     event_loop.run_app(&mut app).expect("event loop");
+    ExitCode::SUCCESS
 }
 
 struct App {
@@ -73,9 +82,17 @@ impl ApplicationHandler<()> for App {
         if self.window.is_some() {
             return;
         }
+        // From the program file, where the build script puts it.
+        let scale = event_loop.primary_monitor().map_or(1.0, |m| m.scale_factor());
+        let icon = |size: f64| {
+            let size = (size * scale).round() as u32;
+            Icon::from_resource(1, Some(PhysicalSize::new(size, size))).ok()
+        };
         // Hidden until the first page is drawn, so there is no blank flash.
         let attributes = Window::default_attributes()
             .with_title("MarkDown")
+            .with_window_icon(icon(16.0))
+            .with_taskbar_icon(icon(32.0))
             .with_inner_size(LogicalSize::new(1100.0, 750.0))
             .with_min_inner_size(LogicalSize::new(640.0, 420.0))
             .with_visible(false);

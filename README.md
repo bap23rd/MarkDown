@@ -21,6 +21,16 @@ Build the fastest version, at `target/release/markdown.exe`:
 cargo build --release
 ```
 
+Build the installer, at `dist/MarkDown-Setup-0.3.0.exe`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File release.ps1
+```
+
+The installer is the same program under another name. It installs for the
+current user only, in `%LOCALAPPDATA%\MarkDown`, replacing version 0.2 if that is
+there. Remove it from Windows' Installed apps; documents and settings stay.
+
 ## Check it
 
 ```powershell
