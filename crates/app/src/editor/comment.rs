@@ -78,21 +78,35 @@ impl Editor {
 
     /// Mark `range` as what comment `id` is about. Returns false if it cannot be.
     pub fn mark_comment(&mut self, id: u32, range: Range<usize>) -> bool {
-        let rows = self.parsed();
-        let spans = self.spans(&rows, &range);
-        drop(rows);
-        let steps: Steps = spans
+        let steps: Steps = self
+            .comment_edits(id, range)
             .into_iter()
-            .flat_map(|span| {
-                [
-                    (Edit::new(span.end..span.end, "</cm>"), false),
-                    (Edit::new(span.start..span.start, format!("<cm id={id}>")), true),
-                ]
+            // Only the opening tag pushes the selection along.
+            .map(|edit| {
+                let opening = edit.insert.starts_with("<cm");
+                (edit, opening)
             })
             .collect();
         let marked = !steps.is_empty();
         self.make(steps);
         marked
+    }
+
+    /// The edits that mark `range`, last first so that each leaves the places
+    /// of those after it alone.
+    pub fn comment_edits(&self, id: u32, range: Range<usize>) -> Vec<Edit> {
+        let rows = self.parsed();
+        let mut spans = self.spans(&rows, &range);
+        spans.sort_by_key(|span| std::cmp::Reverse(span.start));
+        spans
+            .into_iter()
+            .flat_map(|span| {
+                [
+                    Edit::new(span.end..span.end, "</cm>"),
+                    Edit::new(span.start..span.start, format!("<cm id={id}>")),
+                ]
+            })
+            .collect()
     }
 
     /// Take comment `id`'s marks off the text, as one step that can be undone.

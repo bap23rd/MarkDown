@@ -322,7 +322,7 @@ impl Painter {
                 None => {
                     self.fill(rect, theme.panel);
                     if picture.path.is_none() {
-                        let text = format!("Image not found: {}", picture.alt);
+                        let text = format!("Image not available: {}", picture.alt);
                         let label = editor.engine.label(&text, 12.0, theme.muted);
                         let outside = self.narrow(rect);
                         let y = rect.y + (rect.h - label.height()) / 2.0;

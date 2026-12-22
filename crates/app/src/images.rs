@@ -11,7 +11,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use markdown_core::parse::Image;
 use vello_cpu::Pixmap;
 
-use crate::assets;
+use crate::{assets, web};
 use crate::layout::{Picture, Rect};
 
 type Key = (PathBuf, u32, u32);
@@ -26,13 +26,20 @@ pub struct Images {
     receiver: Receiver<(Key, Option<Pixmap>)>,
     /// Called from the loading thread when a picture is ready to draw.
     wake: Arc<dyn Fn() + Send + Sync>,
+    /// May pictures be fetched from the web?
+    online: bool,
+    /// Has the document any such picture, and how many had arrived when last
+    /// asked.
+    wants_web: bool,
+    seen: u64,
 }
 
 impl Images {
     pub fn new(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         let (sender, receiver) = channel();
         let (sizes, pixels) = Default::default();
-        Self { folder: None, sizes, pixels, sender, receiver, wake }
+        let (online, wants_web, seen) = (false, false, 0);
+        Self { folder: None, sizes, pixels, sender, receiver, wake, online, wants_web, seen }
     }
 
     /// The document's relative links now start from `folder`.
@@ -42,16 +49,32 @@ impl Images {
         self.pixels.clear();
     }
 
+    pub fn set_online(&mut self, online: bool) {
+        self.online = online;
+    }
+
+    /// Has a picture from the web arrived since this was last asked?
+    pub fn arrived(&mut self) -> bool {
+        let now = web::arrivals();
+        self.wants_web && std::mem::replace(&mut self.seen, now) != now
+    }
+
     /// Where the picture is on disk.
     fn resolve(&self, src: &str) -> Option<PathBuf> {
+        if web::is_web(src) {
+            return self.online.then(|| web::file(src, &self.wake)).flatten();
+        }
         assets::resolve(src, self.folder.as_deref())
     }
 
     /// Size on screen, in pixels, never wider than `available`.
     pub fn size(&mut self, image: &Image, available: f32, scale: f32) -> (f32, f32) {
+        self.wants_web |= web::is_web(&image.src);
         let natural = self.resolve(&image.src).and_then(|path| {
             *self.sizes.entry(path).or_insert_with_key(|path| {
-                let (w, h) = image::image_dimensions(path).ok()?;
+                // By what it holds: a download has no extension.
+                let reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+                let (w, h) = reader.into_dimensions().ok()?;
                 (w > 0 && h > 0).then_some((w as f32, h as f32))
             })
         });

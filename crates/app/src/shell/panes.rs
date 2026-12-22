@@ -79,8 +79,10 @@ impl Shell {
         if view == View::Split {
             let mut images = Images::new(self.wake.clone());
             let engine = self.ui.another();
+            let online = self.settings.online;
             let tab = self.tab();
             images.set_folder(tab.file.folder());
+            images.set_online(online);
             let mut editor = Editor::new(tab.editor.text().to_owned(), engine, images);
             if !tab.editor.engine.source_mode {
                 editor.toggle_source();

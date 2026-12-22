@@ -15,6 +15,10 @@ pub struct Settings {
     pub outline: bool,
     /// Show the formatting buttons.
     pub toolbar: bool,
+    /// May agents on this computer read and edit what is open?
+    pub agents: bool,
+    /// May pictures be loaded from the web?
+    pub online: bool,
     /// Who comments are from; the Windows user name if empty.
     pub name: String,
     /// Most recent first.
@@ -25,7 +29,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { dark: false, outline: false, toolbar: true, name: String::new(), recent: vec![], file: None }
+        Self { dark: false, outline: false, toolbar: true, agents: false, online: true, name: String::new(), recent: vec![], file: None }
     }
 }
 
@@ -47,6 +51,8 @@ impl Settings {
                 Some(("dark", value)) => settings.dark = value == "yes",
                 Some(("outline", value)) => settings.outline = value == "yes",
                 Some(("toolbar", value)) => settings.toolbar = value != "hidden",
+                Some(("agents", value)) => settings.agents = value == "yes",
+                Some(("online", value)) => settings.online = value != "no",
                 Some(("name", value)) => settings.name = value.trim().to_owned(),
                 Some(("recent", path)) if settings.recent.len() < RECENT => {
                     settings.recent.push(path.into());
@@ -76,6 +82,12 @@ impl Settings {
         text += if self.toolbar { "toolbar=shown\n" } else { "toolbar=hidden\n" };
         if !self.name.is_empty() {
             text += &format!("name={}\n", self.name);
+        }
+        if !self.online {
+            text += "online=no\n";
+        }
+        if self.agents {
+            text += "agents=yes\n";
         }
         for path in &self.recent {
             text += &format!("recent={}\n", path.display());

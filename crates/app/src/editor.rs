@@ -902,6 +902,25 @@ impl Editor {
         self.select(anchor, head);
     }
 
+    /// Someone else's edits, as one step of their own. The cursor stays on the
+    /// same text and the view does not move to it.
+    pub fn apply_as(&mut self, author: Author, edits: &[Edit]) {
+        let moved = |p: usize| edits.iter().fold(p, |p, e| e.map(p, false));
+        let (anchor, head) = (moved(self.anchor), moved(self.head));
+        self.doc.seal();
+        self.doc.apply_all(author, edits.to_vec());
+        self.doc.seal();
+        self.reparse();
+        self.select(anchor, head);
+    }
+
+    /// Take back `author`'s latest step, leaving everyone else's.
+    pub fn undo_by(&mut self, author: Author) {
+        if let Some(at) = self.doc.undo(author) {
+            self.after_history(at);
+        }
+    }
+
     /// Add a picture's Markdown, apart from any word before it.
     pub fn insert_picture(&mut self, markdown: &str) {
         self.doc.seal();

@@ -15,7 +15,7 @@ pub(super) const WIDTH: f32 = 290.0;
 const SMALL: f32 = 11.0;
 
 /// A comment being written, before there is anything to keep.
-struct Draft {
+pub(super) struct Draft {
     tab: usize,
     range: Range<usize>,
     /// The text it was chosen in; any change abandons it.
@@ -37,6 +37,20 @@ pub(super) struct Panel {
     reveal: bool,
     /// Tab and cursor last drawn, to follow the cursor into marked text.
     cursor: (usize, usize),
+}
+
+impl Panel {
+    /// What the comment being written in `tab` is about, if its text is as it was.
+    pub fn draft_range(&self, tab: usize, revision: u64) -> Option<Range<usize>> {
+        let draft = self.draft.as_ref().filter(|d| d.tab == tab && d.revision == revision)?;
+        Some(draft.range.clone())
+    }
+
+    pub fn move_draft(&mut self, range: Range<usize>, revision: u64) {
+        if let Some(draft) = &mut self.draft {
+            (draft.range, draft.revision) = (range, revision);
+        }
+    }
 }
 
 /// What one card says, ready to measure and draw.

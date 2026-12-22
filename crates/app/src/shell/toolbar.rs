@@ -388,6 +388,10 @@ impl Shell {
             }
             _ => return,
         };
+        // Buttons that say what they do need no name.
+        if name.is_empty() {
+            return;
+        }
         let area = self.hot.iter().rfind(|(_, t)| Some(*t) == self.hover).map(|(r, _)| *r);
         let Some(area) = area else { return };
         let theme = self.ui.theme;

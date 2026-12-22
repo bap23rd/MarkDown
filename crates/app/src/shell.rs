@@ -3,7 +3,9 @@
 //! Like the editor, this knows nothing about the window. Whatever needs the
 //! system (dialogs, the clipboard) is handed back as a [`Command`].
 
+mod agent;
 mod comments;
+mod connect;
 mod icons;
 mod panes;
 mod pictures;
@@ -12,6 +14,7 @@ mod toolbar;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use winit::keyboard::{Key, ModifiersState, NamedKey};
@@ -22,6 +25,7 @@ use markdown_core::tags;
 
 use crate::assets::{self, Home};
 use crate::comments::{self as threads, Comments};
+use crate::connect::{Agent, Places};
 use crate::editor::{
     COLOURS, Editor, Format, HIGHLIGHTS, Heading, LETTER_SPACINGS, LINE_SPACINGS, Mark, Move,
 };
@@ -34,6 +38,7 @@ use crate::paint::{Painter, scroll_thumb};
 use crate::settings::Settings;
 use crate::theme::{self, Color, Theme};
 
+pub use agent::AGENT;
 pub use panes::View;
 pub use popups::Custom;
 
@@ -86,6 +91,16 @@ pub enum Command {
     AddComment,
     /// Show or hide the panel of comments.
     Comments,
+    /// Let agents on this computer work with the open documents, or stop.
+    Agents,
+    /// Allow or stop loading pictures from the web.
+    Internet,
+    UndoAgent,
+    /// The box for setting agents up.
+    ConnectAgents,
+    /// Save the skill to a file, or copy the settings, for any agent.
+    SaveSkill,
+    CopySetup,
     /// Save a plain Markdown copy.
     Export(Flavor),
     /// Copy as plain Markdown.
@@ -136,6 +151,12 @@ pub enum Target {
     DeleteThread(u32),
     ShowResolved,
     CloseComments,
+    EnableMcp(Agent),
+    InstallSkill(Agent),
+    /// Save the skill, from an agent's row or from the foot of the box.
+    SaveSkill(Option<Agent>),
+    AgentInfo(Agent),
+    CloseConnect,
     PreviousMatch,
     NextMatch,
     MatchCase,
@@ -178,6 +199,8 @@ struct OpenMenu {
 }
 
 pub struct Tab {
+    /// Stays the same while the tab is open, for agents to name it by.
+    pub id: u64,
     pub editor: Editor,
     pub file: File,
     other: Option<panes::Other>,
@@ -230,6 +253,9 @@ pub struct Shell {
     /// Where in the scroll bar's thumb it was grabbed.
     scroll_grab: Option<f32>,
     panel: comments::Panel,
+    connect: Option<connect::Connect>,
+    /// Where agents keep their settings; `None` in most tests.
+    pub agent_places: Option<Places>,
     /// Where the picture with controls on it starts.
     picture: Option<usize>,
     resize: Option<pictures::Resize>,
@@ -266,6 +292,8 @@ impl Shell {
             last_click: None,
             scroll_grab: None,
             panel: comments::Panel::default(),
+            connect: None,
+            agent_places: None,
             picture: None,
             resize: None,
             popup: None,
@@ -290,8 +318,11 @@ impl Shell {
     fn add_tab(&mut self, text: String, file: File) {
         let mut images = Images::new(self.wake.clone());
         images.set_folder(file.folder());
+        images.set_online(self.settings.online);
         let editor = Editor::new(text, self.ui.another(), images);
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         let tab = Tab {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
             editor,
             file,
             other: None,
@@ -355,7 +386,8 @@ impl Shell {
         let moves = old.is_none_or(|old| !same_path(old, &path));
         let mut file = if moves { tab.file.moved_to(&path)? } else { tab.file.clone() };
         file.path = Some(path.clone());
-        let edits = if moves {
+        // A package takes in every picture it can, however its link was written.
+        let edits = if moves || file.package_folder().is_some() {
             let (from, to) = (tab.file.home(&holding), file.home(&holding));
             assets::bring_along(tab.editor.text(), &from, &to, &holding)?
         } else {
@@ -540,6 +572,13 @@ impl Shell {
             Command::EditLink => self.edit_link(),
             Command::AddComment => self.add_comment(),
             Command::Comments => self.open_panel(!self.panel.open),
+            Command::Agents => {
+                self.settings.agents = !self.settings.agents;
+                self.settings.save();
+            }
+            Command::UndoAgent if self.focus == Focus::Page => self.editor().undo_by(AGENT),
+            Command::UndoAgent => {}
+            Command::ConnectAgents => self.open_connect(),
             Command::Custom(custom) => self.custom(custom),
             Command::Find => self.open_find(Focus::Find),
             Command::Replace => self.open_find(Focus::Replace),
@@ -558,6 +597,21 @@ impl Shell {
                 self.settings.toolbar = !self.settings.toolbar;
                 self.settings.save();
                 self.arrange();
+            }
+            Command::Internet => {
+                self.settings.online = !self.settings.online;
+                self.settings.save();
+                crate::web::retry();
+                let online = self.settings.online;
+                for tab in &mut self.tabs {
+                    let folder = tab.file.folder().map(Path::to_owned);
+                    for editor in tab.editors() {
+                        editor.images.set_online(online);
+                        // Which also forgets the sizes and pixels held.
+                        editor.images.set_folder(folder.as_deref());
+                        editor.forget_layouts();
+                    }
+                }
             }
             Command::Outline => {
                 self.settings.outline = !self.settings.outline;
@@ -588,6 +642,8 @@ impl Shell {
             | Command::CopySource
             | Command::Paste
             | Command::Picture
+            | Command::SaveSkill
+            | Command::CopySetup
             | Command::Export(_)
             | Command::CopyPlain(_) => return Outcome::Ask(command),
         }
@@ -676,6 +732,7 @@ impl Shell {
             1 => vec![
                 entry("Undo", "Ctrl+Z", Command::Undo),
                 entry("Redo", "Ctrl+Y", Command::Redo),
+                entry("Undo Agent's Change", "", Command::UndoAgent),
                 Item::Line,
                 entry("Cut", "Ctrl+X", Command::Cut),
                 entry("Copy", "Ctrl+C", Command::Copy),
@@ -753,6 +810,9 @@ impl Shell {
                     toggle("Outline", "Ctrl+Shift+E", Command::Outline, self.settings.outline),
                     toggle("Dark Mode", "Ctrl+Shift+L", Command::Dark, self.settings.dark),
                     toggle("Comments", "Ctrl+Shift+C", Command::Comments, self.panel.open),
+                    toggle("Allow Agents", "", Command::Agents, self.settings.agents),
+                    entry("Connect an Agent…", "", Command::ConnectAgents),
+                    toggle("Internet Access", "", Command::Internet, self.settings.online),
                     Item::Line,
                     entry("Next Tab", "Ctrl+Tab", Command::NextTab),
                     entry("Previous Tab", "Ctrl+Shift+Tab", Command::PreviousTab),
@@ -936,6 +996,13 @@ impl Shell {
         let alt = modifiers.alt_key();
         // Typing moves things from under the mouse.
         (self.picture, self.link_tip) = (None, None);
+        if self.connecting() {
+            if *key == Key::Named(NamedKey::Escape) {
+                self.close_connect();
+                return Outcome::Done;
+            }
+            return Outcome::Ignored;
+        }
         if self.menu.is_some()
             && let Some(outcome) = self.menu_key(key)
         {
@@ -1263,6 +1330,11 @@ impl Shell {
             Target::DeleteThread(id) => self.delete_thread(id),
             Target::ShowResolved => self.toggle_resolved(),
             Target::CloseComments => self.open_panel(false),
+            Target::EnableMcp(agent) => self.enable_mcp(agent),
+            Target::InstallSkill(agent) => self.install_skill(agent),
+            Target::SaveSkill(_) => return self.run(Command::SaveSkill),
+            Target::AgentInfo(_) => {}
+            Target::CloseConnect => self.close_connect(),
             Target::Tool(command) => return self.run(command),
             Target::View(view) => self.set_view(view),
             Target::Heading(i) => {
@@ -1413,7 +1485,7 @@ impl Shell {
     }
 
     pub fn scroll(&mut self, amount: f32) {
-        if self.menu.is_some() {
+        if self.menu.is_some() || self.connecting() {
             return;
         }
         // What was under the mouse has moved away.
@@ -1460,7 +1532,7 @@ impl Shell {
 
     /// Where to draw the blinking cursor, if anywhere.
     pub fn caret(&mut self) -> Option<Rect> {
-        if self.menu.is_some() {
+        if self.menu.is_some() || self.connecting() {
             return None;
         }
         if self.focus != Focus::Page {
@@ -1491,6 +1563,11 @@ impl Shell {
         self.hot.clear();
         let theme = self.ui.theme;
         painter.begin(theme.background);
+        for editor in self.tabs[self.active].editors() {
+            if editor.images.arrived() {
+                editor.forget_layouts();
+            }
+        }
         self.follow_comments();
         self.draw_pages(painter);
         self.draw_selected_picture(painter);
@@ -1502,6 +1579,7 @@ impl Shell {
         self.draw_find(painter);
         self.draw_status(painter);
         self.draw_popup(painter);
+        self.draw_connect(painter);
         self.draw_menus(painter);
         self.draw_tip(painter);
         self.draw_link_tip(painter);
@@ -1924,6 +2002,17 @@ impl Shell {
         let info = self.ui.label(&format!("{words} words"), TEXT, theme.muted);
         right -= info.width() + self.px(12.0);
         painter.text(&info, right, bar.y + (h - info.height()) / 2.0, theme.muted);
+        // Said plainly while others can get at the documents.
+        let (words, color) = match self.settings.agents {
+            true => ("Agents on", theme.link),
+            false => ("Agents off", theme.muted),
+        };
+        let on = self.ui.label(words, TEXT, color);
+        let w = (on.width() + self.px(14.0)).round();
+        right -= w + self.px(10.0);
+        let area = Rect { x: right, y: bar.y + self.px(3.0), w, h: h - self.px(6.0) };
+        self.button(painter, area, Target::Tool(Command::ConnectAgents), false);
+        painter.text(&on, right + self.px(7.0), bar.y + (h - on.height()) / 2.0, color);
         let shown = self.fit(&folder, right - self.px(32.0));
         self.label(painter, &shown, self.px(12.0), bar, true);
     }

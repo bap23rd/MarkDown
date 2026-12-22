@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use crate::modal::modal;
 use markdown::assets::{self, Source};
+use markdown::connect::{self, Places};
 use markdown::layout::Rect;
+use markdown::{mcp, remote};
 use markdown::package;
 use markdown::paint::Painter;
 use markdown::settings::Settings;
@@ -42,10 +44,14 @@ const BLINK: Duration = Duration::from_millis(530);
 fn main() -> ExitCode {
     let started = Instant::now();
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    // How an agent starts it: no window, only a go-between.
+    if arguments.first().is_some_and(|a| a == "--mcp") {
+        return bridge();
+    }
     if let Some(code) = setup::run(&arguments) {
         return code;
     }
-    let event_loop = EventLoop::with_user_event().build().expect("a desktop to run on");
+    let event_loop = EventLoop::<Event>::with_user_event().build().expect("a desktop to run on");
     let mut app = App {
         started,
         proxy: event_loop.create_proxy(),
@@ -57,9 +63,28 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+enum Event {
+    /// Something ready to draw.
+    Wake,
+    Agent(remote::Request),
+}
+
+/// Where the settings are, and so where a running app says it can be reached.
+fn settings_folder() -> Option<PathBuf> {
+    Settings::default_file()?.parent().map(Path::to_owned)
+}
+
+fn bridge() -> ExitCode {
+    let Some(folder) = settings_folder() else { return ExitCode::FAILURE };
+    match mcp::serve(&folder, std::io::stdin().lock(), std::io::stdout().lock()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
 struct App {
     started: Instant,
-    proxy: EventLoopProxy<()>,
+    proxy: EventLoopProxy<Event>,
     open_first: Vec<PathBuf>,
     /// Print how long things take, when `MARKDOWN_TIMING` is set.
     timing: bool,
@@ -67,6 +92,9 @@ struct App {
 }
 
 struct Main {
+    /// Listening for agents, while they are allowed.
+    server: Option<remote::Server>,
+    proxy: EventLoopProxy<Event>,
     // Dropped in this order: the surface must go before the window.
     surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
     window: Arc<Window>,
@@ -91,7 +119,7 @@ struct Main {
     timing: bool,
 }
 
-impl ApplicationHandler<()> for App {
+impl ApplicationHandler<Event> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -118,11 +146,13 @@ impl ApplicationHandler<()> for App {
 
         let proxy = self.proxy.clone();
         let wake = Arc::new(move || {
-            let _ = proxy.send_event(());
+            let _ = proxy.send_event(Event::Wake);
         });
         let settings = Settings::load(Settings::default_file());
         window.set_theme(Some(window_theme(settings.dark)));
         let mut main = Main {
+            server: None,
+            proxy: self.proxy.clone(),
             surface,
             painter: Painter::new(1, 1),
             shell: Shell::new(window.scale_factor() as f32, settings, wake),
@@ -143,6 +173,8 @@ impl ApplicationHandler<()> for App {
         for path in self.open_first.drain(..) {
             main.open(&path);
         }
+        main.shell.agent_places = Places::usual();
+        main.listen();
         main.resize(main.window.inner_size());
         main.present();
         main.window.set_visible(true);
@@ -152,11 +184,16 @@ impl ApplicationHandler<()> for App {
         self.window = Some(main);
     }
 
-    fn user_event(&mut self, _: &ActiveEventLoop, (): ()) {
-        // A picture finished loading.
-        if let Some(main) = &mut self.window {
-            main.refresh();
+    fn user_event(&mut self, _: &ActiveEventLoop, event: Event) {
+        let Some(main) = &mut self.window else { return };
+        if let Event::Agent(request) = event {
+            // Turned off while this was on its way.
+            if main.server.is_none() {
+                return;
+            }
+            request.serve(|tool, args, who| main.shell.agent(tool, args, who));
         }
+        main.refresh();
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -191,6 +228,10 @@ impl ApplicationHandler<()> for App {
             WindowEvent::RedrawRequested => main.present(),
             WindowEvent::Focused(focused) => {
                 main.focused = focused;
+                // With several windows, agents reach the one last used.
+                if focused && let Some(server) = &main.server {
+                    let _ = server.announce();
+                }
                 main.blink_on = focused;
                 main.next_blink = Instant::now() + BLINK;
                 main.window.request_redraw();
@@ -378,11 +419,20 @@ impl Main {
         if self.window.theme() != Some(theme) {
             self.window.set_theme(Some(theme));
         }
+        self.listen();
         self.refresh();
     }
 
     fn run(&mut self, command: Command) {
         match command {
+            Command::SaveSkill => self.save_skill(),
+            Command::CopySetup => {
+                if let Some(places) = &self.shell.agent_places {
+                    let text = places.manual();
+                    self.set_clipboard(text);
+                    self.shell.setup_copied();
+                }
+            }
             Command::Open => {
                 let dialog = open_dialog(&self.window);
                 let paths = modal(&self.window, || dialog.pick_files()).unwrap_or_default();
@@ -596,6 +646,42 @@ impl Main {
         let Some(target) = modal(&self.window, || dialog.save_file()) else { return };
         if let Err(error) = self.shell.export(target.clone(), flavor) {
             self.report("Could not export", &target, &error);
+        }
+    }
+
+    fn save_skill(&mut self) {
+        let dialog = rfd::FileDialog::new()
+            .set_parent(&self.window)
+            .add_filter("Zip, to upload", &["zip"])
+            .add_filter("Instructions", &["md"])
+            .set_file_name("markdown-editor.zip");
+        let Some(path) = modal(&self.window, || dialog.save_file()) else { return };
+        match connect::save_skill(&path) {
+            Ok(()) => self.shell.skill_saved(),
+            Err(error) => self.report("Could not save", &path, &error),
+        }
+    }
+
+    /// Start or stop listening, to match the setting.
+    fn listen(&mut self) {
+        if self.shell.settings.agents == self.server.is_some() {
+            return;
+        }
+        if !self.shell.settings.agents {
+            self.server = None;
+            return;
+        }
+        let Some(folder) = settings_folder() else { return };
+        let proxy = self.proxy.clone();
+        let deliver = move |request| {
+            let _ = proxy.send_event(Event::Agent(request));
+        };
+        match remote::Server::start(&folder, deliver) {
+            Ok(server) => self.server = Some(server),
+            Err(error) => {
+                self.shell.settings.agents = false;
+                self.report("Could not allow agents, using", &folder, &error);
+            }
         }
     }
 

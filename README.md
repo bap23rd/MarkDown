@@ -58,6 +58,26 @@ the `.mdp` file, so a plain `.md` file is offered a `.mdp` when you save.
 Comments carry your Windows user name, or the `name=` line in
 `%APPDATA%\MarkDown\settings.txt`.
 
+## Agents
+
+An agent such as Claude Code can read, edit and comment on the documents you
+have open. Click **Agents off** in the status bar, or View > Connect an Agent:
+
+- **Enable MCP** adds MarkDown to that agent's settings and allows agents
+  whenever MarkDown is open. Restart the agent afterwards. A copy of the file as
+  it was is kept beside it, ending `.before-markdown`.
+- **Install Skill** puts the instructions where the agent looks for them. The
+  Claude app takes skills only by upload: save the .zip and add it there.
+- For any other agent, **Copy Setup** and **Save Skill** give you both to add by
+  hand.
+
+Claude Code, Claude Chat, Codex, GitHub Copilot, Cursor, Antigravity and Gemini
+CLI are listed; the i beside each says what it is and why it was found. Changes show as they are made and are left unsaved; Edit > Undo Agent's
+Change takes them back without touching your own typing.
+
+The app listens only on this computer, and only while agents are allowed. Any
+program running as you can then reach it, as it could reach your files.
+
 ## Beyond Markdown
 
 The toolbar adds text colour, highlight, underline, superscript, subscript,
@@ -65,6 +85,9 @@ letter and line spacing, line breaks and dropdown blocks. Each is written into
 the text as a small tag, listed in [the plan](Resources/Plan.md#extended-tags).
 
 Save as `.mdp` to keep the text and its pictures together in one file.
+
+Pictures at web addresses are downloaded and shown, without cookies or sign-in.
+Untick View > Internet Access to stop that.
 
 To hand a document to something that only reads Markdown, use **File, Export**
 or **Edit, Copy as**. *Clean* removes the extended formatting and keeps the
