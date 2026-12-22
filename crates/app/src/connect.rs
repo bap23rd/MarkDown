@@ -271,6 +271,52 @@ impl Places {
         Ok(())
     }
 
+    /// Take out what this app put in: its server entry, if that still points
+    /// here, and its skill. For uninstalling.
+    pub fn disconnect(&self, agent: Agent) -> io::Result<()> {
+        for path in self.settings(agent) {
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            if let Some(new) = self.without(agent, &text) {
+                file::write(&path, new.as_bytes())?;
+            }
+        }
+        for path in self.skill_files(agent) {
+            let ours = std::fs::read_to_string(&path)
+                .is_ok_and(|s| s.lines().any(|l| l == format!("name: {SKILL_NAME}")));
+            if ours {
+                std::fs::remove_file(&path)?;
+                // Only if nothing else was put beside it.
+                if let Some(folder) = path.parent() {
+                    let _ = std::fs::remove_dir(folder);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The settings without our entry, or `None` if there is none to remove.
+    fn without(&self, agent: Agent, text: &str) -> Option<String> {
+        let command = self.command();
+        let ours = |found: Option<&str>| found.is_some_and(|f| f.eq_ignore_ascii_case(&command));
+        if agent == Agent::Codex {
+            let mut all: toml_edit::DocumentMut = text.parse().ok()?;
+            let servers = all.get_mut("mcp_servers")?.as_table_mut()?;
+            if !ours(servers.get(SERVER)?.get("command")?.as_str()) {
+                return None;
+            }
+            servers.remove(SERVER);
+            return Some(all.to_string());
+        }
+        let mut all: Value = serde_json::from_str(text.trim_start_matches('\u{FEFF}')).ok()?;
+        let servers = all.get_mut("mcpServers")?.as_object_mut()?;
+        if !ours(servers.get(SERVER)?["command"].as_str()) {
+            return None;
+        }
+        // The rest stay in their order.
+        servers.shift_remove(SERVER);
+        Some(serde_json::to_string_pretty(&all).ok()? + "\n")
+    }
+
     fn with_json(&self, agent: Agent, text: &str) -> io::Result<String> {
         let unreadable = || {
             io::Error::new(

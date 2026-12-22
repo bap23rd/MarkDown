@@ -61,6 +61,37 @@ fn what_is_already_there_is_kept() {
 }
 
 #[test]
+fn uninstalling_takes_out_only_what_was_put_in() {
+    let (root, p) = places("remove");
+    let json = p.home.join(".cursor/mcp.json");
+    std::fs::create_dir_all(json.parent().unwrap()).unwrap();
+    std::fs::write(&json, r#"{"mcpServers":{"other":{"command":"x"}}}"#).unwrap();
+    for agent in AGENTS {
+        p.connect(agent).unwrap();
+        if !agent.takes_skill_by_hand() {
+            p.install_skill(agent).unwrap();
+        }
+    }
+    // Someone's own file beside the skill stays.
+    let beside = p.home.join(".claude/skills/markdown-editor/notes.md");
+    std::fs::write(&beside, "mine").unwrap();
+    for agent in AGENTS {
+        p.disconnect(agent).unwrap();
+        assert!(!p.connected(agent) && !p.has_skill(agent), "{agent:?}");
+    }
+    assert!(beside.exists() && !p.home.join(".codex/skills").exists());
+    assert!(!p.home.join(".cursor/skills/markdown-editor").exists());
+    assert!(std::fs::read_to_string(&json).unwrap().contains("\"other\""));
+
+    // An entry pointing at some other copy of the app is not ours to remove.
+    p.connect(Agent::Cursor).unwrap();
+    let elsewhere = Places { program: r"D:\other\markdown.exe".into(), ..p.clone() };
+    elsewhere.disconnect(Agent::Cursor).unwrap();
+    assert!(p.connected(Agent::Cursor));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn a_file_that_cannot_be_read_is_left_alone() {
     let (root, p) = places("bad");
     let file = p.home.join(".gemini/settings.json");

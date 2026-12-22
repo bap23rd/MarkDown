@@ -8,6 +8,7 @@ use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
+use markdown::connect::{AGENTS, Places};
 use markdown::install::{Place, VERSION};
 use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 
@@ -105,13 +106,21 @@ fn install(quiet: bool) -> Result<(), String> {
 fn uninstall(quiet: bool) -> Result<(), String> {
     let place = place()?;
     let action = "Uninstall".to_owned();
-    let text = "Your documents and settings are kept.";
+    let text = "Your documents and settings are kept. MarkDown and its skill are removed from \
+                your AI agents.";
     let buttons = MessageButtons::OkCancelCustom(action.clone(), "Cancel".into());
     if !quiet
         && dialog("Uninstall MarkDown?", text).set_buttons(buttons).show()
             != MessageDialogResult::Custom(action)
     {
         return Ok(());
+    }
+    // An agent's settings that cannot be changed are no reason to stay.
+    if let Some(mut agents) = Places::usual() {
+        agents.program = place.program();
+        for agent in AGENTS {
+            let _ = agents.disconnect(agent);
+        }
     }
     for leftover in place.uninstall().map_err(|e| e.to_string())? {
         delete_soon(&leftover);

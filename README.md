@@ -21,7 +21,7 @@ Build the fastest version, at `target/release/markdown.exe`:
 cargo build --release
 ```
 
-Build the installer, at `dist/MarkDown-Setup-0.3.0.exe`:
+Build the installer, at `dist/MarkDown-Setup-0.4.0.exe`:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File release.ps1
@@ -77,6 +77,8 @@ Change takes them back without touching your own typing.
 
 The app listens only on this computer, and only while agents are allowed. Any
 program running as you can then reach it, as it could reach your files.
+
+Uninstalling MarkDown takes its entry and skill out of your agents again.
 
 ## Beyond Markdown
 
