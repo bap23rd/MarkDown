@@ -1,4 +1,4 @@
-//! Colours. See `Resources/StyleGuide.md`: white, black and light grey, with
+//! Colours: white, black and light grey, with
 //! colour kept for things that mean something.
 
 use markdown_core::code::Token;

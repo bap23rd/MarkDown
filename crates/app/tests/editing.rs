@@ -32,10 +32,7 @@ fn check(before: &str, act: impl Fn(&mut Editor), after: &str) {
 
 #[test]
 fn typing_changes_only_what_was_typed() {
-    let text = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../Resources/TEST.md"
-    ))
+    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/sample.md"))
     .unwrap()
     .replace("\r\n", "\n");
     let at = text.find("Philosophy\n").unwrap();
@@ -104,8 +101,8 @@ fn arrows_visit_every_character() {
 /// Holding an arrow key must always get to the end, whatever is in the way.
 #[test]
 fn arrows_never_get_stuck() {
-    for name in ["TEST.md", "demo/Demo.md", "Plan.md"] {
-        let path = format!("{}/../../Resources/{name}", env!("CARGO_MANIFEST_DIR"));
+    for name in ["crates/app/tests/fixtures/sample.md", "Resources/demo/Demo.md", "README.md"] {
+        let path = format!("{}/../../{name}", env!("CARGO_MANIFEST_DIR"));
         let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
         let new = || {
             let images = Images::new(Arc::new(|| {}));

@@ -1,5 +1,5 @@
-//! The extended tags this app understands. See "Extended tags" in
-//! `Resources/Plan.md`.
+//! The extended tags this app understands. Each is
+//! valid inline HTML, so other viewers show the text and pass over the tag.
 
 use std::ops::Range;
 

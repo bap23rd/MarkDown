@@ -302,8 +302,14 @@ mod tests {
 
     #[test]
     fn real_documents_tile() {
-        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../Resources/");
-        for name in ["TEST.md", "Overview.md", "StyleGuide.md", "Plan.md", "TechStack.md"] {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../");
+        let names = [
+            "crates/app/tests/fixtures/sample.md",
+            "Resources/demo/Demo.md",
+            "README.md",
+            "skills/markdown-editor/SKILL.md",
+        ];
+        for name in names {
             let text = std::fs::read_to_string(format!("{root}{name}")).unwrap();
             let unix = text.replace("\r\n", "\n");
             check_tiling(&unix);

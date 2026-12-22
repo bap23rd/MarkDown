@@ -1,7 +1,8 @@
 //! The document model: text, edits, undo and Markdown structure.
 //!
-//! Nothing here knows about windows, fonts or pixels. See `Resources/Plan.md`
-//! for the rules this crate exists to enforce.
+//! Nothing here knows about windows, fonts or pixels. The raw text is the
+//! document: an edit changes only the characters edited, and everyone who
+//! changes it does so the same way.
 
 pub mod code;
 pub mod document;

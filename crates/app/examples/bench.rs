@@ -18,7 +18,7 @@ const SAMPLES: usize = 50;
 const PAUSE: Duration = Duration::from_millis(60);
 
 fn main() {
-    let page = include_str!("../../../Resources/TEST.md").replace("\r\n", "\n");
+    let page = include_str!("../tests/fixtures/sample.md").replace("\r\n", "\n");
     let sizes = [("10 KB", 1), ("100 KB", 10), ("1 MB", 105)];
     println!("{:<8} {:>9} {:>9} {:>9} {:>9} {:>9}", "", "open", "typical", "slowest", "scroll", "to end");
     for (name, copies) in sizes {
