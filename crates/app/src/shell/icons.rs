@@ -38,4 +38,8 @@ pub const COLUMNS: &str =
     "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM9 3v18M15 3v18";
 pub const INSERT: &str = "M12 5v14M5 12h14";
 
+pub const COLOUR: &str = "M12 3.5C9.5 7.5 6 11 6 14.5a6 6 0 0 0 12 0C18 11 14.5 7.5 12 3.5z";
+pub const HIGHLIGHT: &str = "M14.5 3.5l6 6-9 9h-6v-6zM11 7l6 6M4 22h16";
+pub const SPACING: &str = "M6 4v16M3 7l3-3 3 3M3 17l3 3 3-3M13 6h8M13 12h8M13 18h8";
+
 pub const ARROW: &str = "M8 10l4 4 4-4";

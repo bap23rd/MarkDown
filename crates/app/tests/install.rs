@@ -78,6 +78,8 @@ fn uninstalling_leaves_nothing_behind() {
     let kind = s.get("Classes\\.md", "").unwrap();
     let open = s.get(&format!("Classes\\{kind}\\shell\\open\\command"), "").unwrap();
     assert_eq!(open, format!("\"{program}\" \"%1\""));
+    assert_eq!(s.get("Classes\\.mdp", "").as_deref(), Some("MarkDown.Package"));
+    assert!(s.get("Classes\\MarkDown.Package\\shell\\open\\command", "").is_some());
     for extension in [".md", ".markdown", ".mdown", ".mkd"] {
         assert!(s.get(&format!("Classes\\{extension}\\OpenWithProgids"), &kind).is_some());
         let offered = s.get("MarkDown\\Capabilities\\FileAssociations", extension);

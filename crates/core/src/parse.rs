@@ -41,6 +41,11 @@ pub enum RowKind {
     Code { language: String },
     Table { align: Vec<Align> },
     Rule,
+    /// The title of a block that can be folded away. `open` is how the text
+    /// asks for it to start.
+    Summary { open: bool },
+    /// The end of such a block.
+    DetailsEnd,
     /// Shown exactly as written: HTML, metadata, link definitions.
     Raw,
 }
@@ -58,8 +63,14 @@ pub struct Style {
     /// Syntax characters, shown quietly while being edited.
     pub syntax: bool,
     pub color: Option<[u8; 3]>,
+    /// Colour of a highlight, if not the usual one.
+    pub mark_color: Option<[u8; 3]>,
     /// Extra pixels between letters.
     pub spacing: f32,
+    /// Line height in lines of text, or 0 for the usual.
+    pub line_spacing: f32,
+    /// 1 for superscript, -1 for subscript.
+    pub raise: i8,
 }
 
 impl Style {
@@ -146,7 +157,7 @@ pub fn parse(text: &str) -> Vec<Row> {
 
 /// End of the metadata block that may open a document. The parser library also
 /// finds these further down, where `---` is meant as a divider.
-fn front_matter(text: &str) -> Option<usize> {
+pub(crate) fn front_matter(text: &str) -> Option<usize> {
     let mut lines = text.split('\n');
     let mut end = lines.next().filter(|line| line.trim_end() == "---")?.len();
     for (i, line) in lines.enumerate() {
@@ -519,7 +530,8 @@ impl<'a> Builder<'a> {
             line_end(text, leaf.range.start + own.len())
         };
 
-        let content = if matches!(leaf.kind, RowKind::Table { .. }) {
+        let mut kind = leaf.kind;
+        let content = if matches!(kind, RowKind::Table { .. }) {
             leaf.cells
         } else {
             let mut content = Content { range: start..end, ..leaf.content };
@@ -541,16 +553,79 @@ impl<'a> Builder<'a> {
                 }
             }
             tile(text, &mut content);
+            if kind == RowKind::Raw
+                && let Some((found, title)) = dropdown(text, &content)
+            {
+                kind = found;
+                retitle(&mut content, title);
+            }
             vec![content]
         };
         self.rows.push(Row {
             range: start..end,
-            kind: leaf.kind,
+            kind,
             containers: self.containers.clone(),
             marker: leaf.marker,
             content,
         });
     }
+}
+
+/// Is this HTML the start or end of a block that folds? If it is the start,
+/// also where its title is.
+fn dropdown(text: &str, content: &Content) -> Option<(RowKind, Range<usize>)> {
+    let written = |p: &&Piece| p.kind != PieceKind::Prefix;
+    let pieces: Vec<&Piece> = content.pieces.iter().filter(written).collect();
+    let (from, to) = (pieces.first()?.range.start, pieces.last()?.range.end);
+    let html = &text[from..to];
+    if html.trim() == "</details>" {
+        return Some((RowKind::DetailsEnd, to..to));
+    }
+    let tags = tags::scan(html);
+    let [details, summary, end] = tags.as_slice() else { return None };
+    let named = |t: &tags::Tag<'_>, name: &str, closing| t.name == name && t.closing == closing;
+    let title = summary.range.end..end.range.start;
+    // Nothing but the tags and the title, which is one line.
+    let blank = |s: &str| s.chars().all(|c| c == '>' || c.is_whitespace());
+    let fits = named(details, "details", false)
+        && named(summary, "summary", false)
+        && named(end, "summary", true)
+        && blank(&html[..details.range.start])
+        && blank(&html[details.range.end..summary.range.start])
+        && blank(&html[end.range.end..])
+        && !html[title.clone()].contains(['\n', '<']);
+    let open = details.attributes.split_whitespace().any(|a| a == "open" || a.starts_with("open="));
+    fits.then(|| (RowKind::Summary { open }, from + title.start..from + title.end))
+}
+
+/// Show the title as words and nothing else. The tags are drawn as a
+/// triangle and a line, and are edited in the source view: were they shown
+/// here, a cursor moving through could land before them.
+fn retitle(content: &mut Content, title: Range<usize>) {
+    let mut pieces = Vec::with_capacity(content.pieces.len() + 2);
+    for piece in content.pieces.drain(..) {
+        if piece.kind == PieceKind::Prefix {
+            pieces.push(piece);
+            continue;
+        }
+        let Range { start, end } = piece.range;
+        let inside = title.start.clamp(start, end)..title.end.clamp(start, end);
+        for (range, kind) in [
+            (start..inside.start, PieceKind::Prefix),
+            (inside.clone(), PieceKind::Text(Style::default())),
+            (inside.end..end, PieceKind::Prefix),
+        ] {
+            // An empty title still needs a place for the cursor.
+            let place = matches!(kind, PieceKind::Text(_))
+                && title.is_empty()
+                && start < title.start
+                && title.start < end;
+            if !range.is_empty() || place {
+                pieces.push(Piece { range, kind });
+            }
+        }
+    }
+    content.pieces = pieces;
 }
 
 /// One of our tags, or HTML that stays visible.

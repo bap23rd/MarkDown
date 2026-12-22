@@ -80,7 +80,7 @@ impl Shell {
             let mut images = Images::new(self.wake.clone());
             let engine = self.ui.another();
             let tab = self.tab();
-            images.set_document(tab.file.path.as_deref());
+            images.set_folder(tab.file.folder());
             let mut editor = Editor::new(tab.editor.text().to_owned(), engine, images);
             if !tab.editor.engine.source_mode {
                 editor.toggle_source();

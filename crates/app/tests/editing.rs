@@ -167,3 +167,149 @@ fn clicking_puts_the_cursor_where_it_is_drawn() {
         }
     }
 }
+
+mod dropdowns {
+    use std::sync::Arc;
+
+    use markdown::editor::{Editor, Format, Move};
+    use markdown::images::Images;
+    use markdown::layout::Engine;
+
+    const TEXT: &str =
+        "a\n\n<details>\n<summary>T</summary>\n\nin\n\n</details>\n\nz";
+
+    fn editor(text: &str) -> Editor {
+        let mut e = Editor::new(text.to_owned(), Engine::new(1.0), Images::new(Arc::new(|| {})));
+        e.resize(900.0, 600.0);
+        e.visible();
+        e
+    }
+
+    /// Text of the rows that take up room.
+    fn shown(e: &mut Editor) -> Vec<String> {
+        e.visible()
+            .filter_map(|i| e.drawn(i))
+            .flat_map(|(_, layout, _)| layout.boxes.iter().map(|b| b.shown.text.clone()))
+            .filter(|text| !text.is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn closed_until_opened_and_nothing_changes_in_the_text() {
+        let mut e = editor(TEXT);
+        assert_eq!(shown(&mut e), ["a", "T", "z"]);
+        let title = (0..).find(|i| e.folding(*i).1.is_some()).unwrap();
+        e.toggle_fold(title);
+        assert_eq!(shown(&mut e), ["a", "T", "in", "z"]);
+        e.toggle_fold(title);
+        assert_eq!(shown(&mut e), ["a", "T", "z"]);
+        assert_eq!(e.text(), TEXT);
+        assert!(!e.doc.is_dirty());
+        // The text can ask for it to start open.
+        let mut e = editor(&TEXT.replace("<details>", "<details open>"));
+        assert_eq!(shown(&mut e), ["a", "T", "in", "z"]);
+    }
+
+    #[test]
+    fn the_cursor_steps_over_what_is_closed_and_opens_what_it_is_sent_to() {
+        let mut e = editor(TEXT);
+        for _ in 0..2 {
+            e.go(Move::Down, false);
+        }
+        assert_eq!(&e.text()[e.head()..], "z");
+        e.go(Move::Up, false);
+        assert!(e.text()[e.head()..].contains("</summary>"));
+        e.go(Move::DocStart, false);
+        // As finding a word does.
+        let at = TEXT.find("in\n").unwrap();
+        e.select(at, at + 2);
+        assert!(shown(&mut e).contains(&"in".to_owned()));
+        // Closing it again brings the cursor out to the title.
+        let title = (0..).find(|i| e.folding(*i).1.is_some()).unwrap();
+        e.toggle_fold(title);
+        assert_eq!(e.head(), TEXT.find("</summary>").unwrap());
+    }
+
+    #[test]
+    fn deleting_never_takes_the_tags() {
+        let back = |marked: &str| {
+            let at = marked.find('|').unwrap();
+            let mut e = editor(&marked.replace('|', ""));
+            e.select(at, at);
+            e.delete(Move::Left);
+            let mut text = e.text().to_owned();
+            text.insert(e.head(), '|');
+            text
+        };
+        let block = "<details open>\n<summary>T</summary>\n\nin\n\n</details>";
+        // Backspace at an edge only steps across it.
+        assert_eq!(back(&format!("{block}\n\n|z")), "<details open>\n<summary>T</summary>\n\nin|\n\n</details>\n\nz");
+        assert_eq!(back("<details open>\n<summary>T</summary>\n\n|in\n\n</details>"), "<details open>\n<summary>T|</summary>\n\nin\n\n</details>");
+        assert_eq!(back("<details>\n<summary>|T</summary>\n\n</details>"), "<details>\n<summary>|T</summary>\n\n</details>");
+        // An empty line at the edge goes, and so does an empty block.
+        assert_eq!(back(&format!("{block}\n\n|")), "<details open>\n<summary>T</summary>\n\nin|\n\n</details>");
+        assert_eq!(back("a\n\n<details>\n<summary>|</summary>\n\n</details>"), "a\n\n|");
+    }
+
+    #[test]
+    fn enter_on_an_empty_last_line_leaves_the_block() {
+        let text = "<details open>\n<summary>T</summary>\n\nin\n\n</details>";
+        let mut e = editor(text);
+        let at = text.find("in").unwrap() + 2;
+        e.select(at, at);
+        e.enter();
+        e.enter();
+        e.insert("after");
+        assert_eq!(e.text(), format!("{text}\n\nafter"));
+    }
+
+    #[test]
+    fn undo_opens_what_it_changes_and_the_source_view_forgets_nothing() {
+        let mut e = editor(TEXT);
+        let at = TEXT.find("in\n").unwrap() + 2;
+        e.select(at, at);
+        e.insert("side");
+        let title = (0..).find(|i| e.folding(*i).1.is_some()).unwrap();
+        e.toggle_fold(title);
+        e.undo();
+        assert_eq!(e.text(), TEXT);
+        assert_eq!(e.head(), at);
+        assert!(shown(&mut e).contains(&"in".to_owned()));
+
+        // Left open, it is still open after a look at the source.
+        e.go(Move::DocStart, false);
+        e.toggle_source();
+        e.toggle_source();
+        assert_eq!(shown(&mut e), ["a", "T", "in", "z"]);
+    }
+
+    #[test]
+    fn enter_at_a_title_goes_inside() {
+        let mut e = editor(TEXT);
+        let title = TEXT.find("</summary>").unwrap();
+        e.select(title, title);
+        e.enter();
+        assert_eq!(e.head(), TEXT.find("in\n").unwrap());
+
+        let empty = "<details>\n<summary>T</summary>\n\n</details>";
+        let mut e = editor(empty);
+        let title = empty.find("</summary>").unwrap();
+        e.select(title, title);
+        e.enter();
+        e.insert("new");
+        assert_eq!(e.text(), "<details>\n<summary>T</summary>\n\nnew\n\n</details>");
+    }
+
+    #[test]
+    fn a_new_one_stays_open_while_it_is_written() {
+        let mut e = editor("");
+        e.format(Format::Dropdown);
+        e.insert("Name");
+        e.enter();
+        e.insert("body");
+        assert_eq!(e.text(), "<details>\n<summary>Name</summary>\n\nbody\n\n</details>\n\n");
+        let end = e.text().len();
+        e.select(end, end);
+        assert_eq!(shown(&mut e), ["Name", "body"]);
+    }
+}

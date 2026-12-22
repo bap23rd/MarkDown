@@ -8,6 +8,7 @@ pub mod find;
 pub mod images;
 pub mod install;
 pub mod layout;
+pub mod package;
 pub mod paint;
 pub mod settings;
 pub mod shell;

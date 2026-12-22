@@ -2,8 +2,8 @@
 //!
 //! Pasted and dropped pictures go in a folder beside the document,
 //! `Notes.assets` for `Notes.md`, and are linked by relative path so the two can
-//! be moved together. A document that has no file yet keeps them in a holding
-//! folder until it is saved.
+//! be moved together. A `.mdp` carries them inside it. A document that has no
+//! file yet keeps them in a holding folder until it is saved.
 
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -11,7 +11,9 @@ use std::path::{Component, Path, PathBuf};
 use image::ImageEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use markdown_core::Edit;
-use markdown_core::parse::{self, PieceKind};
+use markdown_core::export::{self, Flavor};
+
+use crate::package;
 
 /// A picture to add to a document.
 pub enum Source {
@@ -28,60 +30,108 @@ pub fn is_picture(path: &Path) -> bool {
     PICTURES.contains(&extension.as_str())
 }
 
-fn folder_of(document: &Path) -> PathBuf {
-    let mut name = document.file_stem().unwrap_or_default().to_owned();
-    name.push(".assets");
-    document.with_file_name(name)
+/// Where a document's links start from, and where its new pictures go.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Home {
+    /// `None` while there is no file, so links are written in full.
+    pub base: Option<PathBuf>,
+    pub pictures: PathBuf,
+    /// Everything it shows must be inside it.
+    pub sealed: bool,
+}
+
+impl Home {
+    pub fn beside(document: &Path) -> Self {
+        let mut name = document.file_stem().unwrap_or_default().to_owned();
+        name.push(".assets");
+        let base = document.parent().map(Path::to_owned);
+        Self { base, pictures: document.with_file_name(name), sealed: false }
+    }
+
+    pub fn inside(package: &Path) -> Self {
+        let pictures = package.join(package::ASSETS);
+        Self { base: Some(package.to_owned()), pictures, sealed: true }
+    }
+
+    pub fn unsaved(holding: &Path) -> Self {
+        Self { base: None, pictures: holding.to_owned(), sealed: false }
+    }
 }
 
 /// Store a picture and return the Markdown that shows it.
-pub fn add(source: Source, document: Option<&Path>, holding: &Path) -> io::Result<String> {
-    let folder = document.map_or(holding.to_owned(), folder_of);
+pub fn add(source: Source, home: &Home) -> io::Result<String> {
+    let folder = &home.pictures;
     let (path, name) = match source {
         Source::File(file) => {
             let name = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-            let beside = document.and_then(Path::parent).is_some_and(|d| file.starts_with(d));
-            (if beside { file } else { copy_into(&file, &folder)? }, name)
+            // One already beside the document can stay where it is.
+            let beside = !home.sealed && home.base.as_ref().is_some_and(|d| file.starts_with(d));
+            (if beside { file } else { copy_into(&file, folder)? }, name)
         }
         Source::Pixels { width, height, rgba } => {
             let mut png = vec![];
             PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Adaptive)
                 .write_image(&rgba, width, height, image::ExtendedColorType::Rgba8)
                 .map_err(io::Error::other)?;
-            (write_new(&folder, "image", "png", &png)?, "image".to_owned())
+            (write_new(folder, "image", "png", &png)?, "image".to_owned())
         }
     };
     // Brackets would end the description early.
     let name = name.replace(['[', ']'], "");
-    Ok(format!("![{name}]({})", link(&path, document)))
+    Ok(format!("![{name}]({})", link(&path, home.base.as_deref())))
 }
 
-/// The document is moving to `to`: copy the pictures kept for it into its new
-/// folder. Returns edits that update the links, last first.
-pub fn bring_along(
-    text: &str,
-    from: Option<&Path>,
-    to: &Path,
-    holding: &Path,
-) -> io::Result<Vec<Edit>> {
-    let folder = folder_of(to);
-    let own: Vec<PathBuf> = from.map(folder_of).into_iter().chain([holding.to_owned()]).collect();
-    let mut edits = vec![];
-    for piece in parse::parse(text).iter().flat_map(|r| &r.content).flat_map(|c| &c.pieces) {
-        let PieceKind::Image(_, image) = &piece.kind else { continue };
-        let Some(file) = resolve(&image.src, from.and_then(Path::parent)) else { continue };
-        let ours = own.iter().any(|folder| file.starts_with(folder)) && !file.starts_with(&folder);
-        if !ours || !file.is_file() {
-            continue;
-        }
-        // The link comes last, after a description that may repeat it.
-        let Some(at) = text[piece.range.clone()].rfind(&image.src) else { continue };
-        let start = piece.range.start + at;
-        let new = link(&copy_into(&file, &folder)?, Some(to));
-        edits.push(Edit::new(start..start + image.src.len(), new));
-    }
+/// The document is moving from one home to another: copy the files kept for it
+/// into the new one. Returns edits that update the links, last first.
+pub fn bring_along(text: &str, from: &Home, to: &Home, holding: &Path) -> io::Result<Vec<Edit>> {
+    let mut edits = carry(text, None, from, to, holding)?;
     edits.reverse();
     Ok(edits)
+}
+
+/// The plain Markdown for a document, with every picture copied to `to`.
+pub fn export(
+    text: &str,
+    flavor: Flavor,
+    from: &Home,
+    to: &Home,
+    holding: &Path,
+) -> io::Result<String> {
+    let edits = carry(text, Some(flavor), from, to, holding)?;
+    Ok(export::render(text, 0..text.len(), &edits))
+}
+
+fn carry(
+    text: &str,
+    flavor: Option<Flavor>,
+    from: &Home,
+    to: &Home,
+    holding: &Path,
+) -> io::Result<Vec<Edit>> {
+    let own = [from.pictures.as_path(), holding];
+    let mut failed = None;
+    let mut relink = |url: &str, image: bool| {
+        let file = resolve(url, from.base.as_deref())?;
+        // An export or a package takes every picture; a plain move only those
+        // kept for this document.
+        let kept = own.iter().any(|folder| file.starts_with(folder));
+        let wanted = kept || image && (to.sealed || flavor.is_some());
+        if !wanted || file.starts_with(&to.pictures) || !file.is_file() {
+            return None;
+        }
+        match copy_into(&file, &to.pictures) {
+            Ok(copy) => Some(link(&copy, to.base.as_deref())),
+            Err(error) => {
+                failed = Some(error);
+                None
+            }
+        }
+    };
+    let edits = match flavor {
+        Some(flavor) => export::plain(text, flavor, &mut relink),
+        None => export::relink(text, &mut relink),
+    };
+    failed.map_or(Ok(edits), Err)
 }
 
 /// The file a link means. Web addresses are not fetched.
@@ -112,9 +162,8 @@ fn tidy(path: &Path) -> PathBuf {
     out
 }
 
-/// Relative to the document if it is inside the same folder.
-fn link(path: &Path, document: Option<&Path>) -> String {
-    let folder = document.and_then(Path::parent);
+/// Relative to `folder` if it is inside it.
+fn link(path: &Path, folder: Option<&Path>) -> String {
     let short = folder.and_then(|f| path.strip_prefix(f).ok()).unwrap_or(path);
     let mut out = String::new();
     for c in short.to_string_lossy().chars() {

@@ -42,7 +42,20 @@ cargo run --release --example bench
 ```
 
 Paste or drop a picture to add it. It is stored beside the document, in
-`Notes.assets` for `Notes.md`.
+`Notes.assets` for `Notes.md`, or inside the file for `.mdp`. Point at a picture
+to drag its corner to a new size, or to put text beside it.
+
+## Beyond Markdown
+
+The toolbar adds text colour, highlight, underline, superscript, subscript,
+letter and line spacing, line breaks and dropdown blocks. Each is written into
+the text as a small tag, listed in [the plan](Resources/Plan.md#extended-tags).
+
+Save as `.mdp` to keep the text and its pictures together in one file.
+
+To hand a document to something that only reads Markdown, use **File, Export**
+or **Edit, Copy as**. *Clean* removes the extended formatting and keeps the
+words. *Compatible* keeps what ordinary HTML can show.
 
 Settings and recent files are kept in `%APPDATA%\MarkDown\settings.txt`, and
 pictures pasted into a document that has not been saved yet in `Pasted images`
@@ -62,7 +75,8 @@ next to it.
 | Ctrl+Shift+E | Outline |
 | Ctrl+Shift+L | Dark mode |
 | Alt+F, Alt+E, Alt+O, Alt+V | Open a menu |
-| Ctrl+B, Ctrl+I, Ctrl+E, Ctrl+Shift+X | Bold, italic, code, strikethrough |
+| Ctrl+B, Ctrl+I, Ctrl+U | Bold, italic, underline |
+| Ctrl+E, Ctrl+Shift+X | Code, strikethrough |
 | Ctrl+1 to Ctrl+3, Ctrl+0 | Headings, plain text |
 | Ctrl+Shift+U, Ctrl+Shift+O, Ctrl+Shift+T | Bulleted, numbered, task list |
 | Ctrl+Shift+Q, Ctrl+Shift+K | Quote, code block |

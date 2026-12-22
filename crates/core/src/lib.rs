@@ -5,6 +5,7 @@
 
 pub mod code;
 pub mod document;
+pub mod export;
 pub mod parse;
 pub mod tags;
 pub mod tree;

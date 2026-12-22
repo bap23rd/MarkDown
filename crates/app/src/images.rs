@@ -35,8 +35,9 @@ impl Images {
         Self { folder: None, sizes, pixels, sender, receiver, wake }
     }
 
-    pub fn set_document(&mut self, path: Option<&Path>) {
-        self.folder = path.and_then(Path::parent).map(Path::to_owned);
+    /// The document's relative links now start from `folder`.
+    pub fn set_folder(&mut self, folder: Option<&Path>) {
+        self.folder = folder.map(Path::to_owned);
         self.sizes.clear();
         self.pixels.clear();
     }
@@ -71,7 +72,7 @@ impl Images {
     pub fn picture(&self, image: &Image, rect: Rect) -> Picture {
         let known = |p: &PathBuf| matches!(self.sizes.get(p), Some(Some(_)));
         let alt = if image.alt.is_empty() { image.src.clone() } else { image.alt.clone() };
-        Picture { rect, path: self.resolve(&image.src).filter(known), alt }
+        Picture { id: 0, rect, path: self.resolve(&image.src).filter(known), alt }
     }
 
     /// Pixels at exactly this size, if ready. Starts loading them if not.

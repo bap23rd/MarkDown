@@ -23,7 +23,16 @@ const NAME: &str = "MarkDown";
 const PROGRAM: &str = "markdown.exe";
 /// The file type, by the name version 0.2 gave it.
 const KIND: &str = "Markdown Document";
-const EXTENSIONS: [&str; 4] = [".md", ".markdown", ".mdown", ".mkd"];
+/// Our own file type.
+const PACKAGE_KIND: &str = "MarkDown.Package";
+const KINDS: [(&str, &str); 2] = [(KIND, "Markdown document"), (PACKAGE_KIND, "MarkDown package")];
+const EXTENSIONS: [(&str, &str); 5] = [
+    (".md", KIND),
+    (".markdown", KIND),
+    (".mdown", KIND),
+    (".mkd", KIND),
+    (".mdp", PACKAGE_KIND),
+];
 
 /// Where everything goes. Tests use places of their own.
 pub struct Place {
@@ -129,11 +138,13 @@ impl Place {
             Ok(CURRENT_USER.create(self.key(path))?.set_string(name, value)?)
         };
 
-        let kind = format!("Classes\\{KIND}");
-        set(&kind, "", "Markdown document")?;
-        set(&format!("{kind}\\DefaultIcon"), "", &icon)?;
-        set(&format!("{kind}\\shell\\open"), "", "Open with MarkDown")?;
-        set(&format!("{kind}\\shell\\open\\command"), "", &open)?;
+        for (kind, description) in KINDS {
+            let kind = format!("Classes\\{kind}");
+            set(&kind, "", description)?;
+            set(&format!("{kind}\\DefaultIcon"), "", &icon)?;
+            set(&format!("{kind}\\shell\\open"), "", "Open with MarkDown")?;
+            set(&format!("{kind}\\shell\\open\\command"), "", &open)?;
+        }
 
         // Offered by Open With, and by Settings as a default app.
         let app = "Classes\\Applications\\markdown.exe";
@@ -144,14 +155,14 @@ impl Place {
         set(abilities, "ApplicationName", NAME)?;
         set(abilities, "ApplicationDescription", "Markdown editor")?;
         set("RegisteredApplications", NAME, &self.key(abilities))?;
-        for extension in EXTENSIONS {
+        for (extension, kind) in EXTENSIONS {
             set(&format!("{app}\\SupportedTypes"), extension, "")?;
-            set(&format!("{abilities}\\FileAssociations"), extension, KIND)?;
-            set(&format!("Classes\\{extension}\\OpenWithProgids"), KIND, "")?;
+            set(&format!("{abilities}\\FileAssociations"), extension, kind)?;
+            set(&format!("Classes\\{extension}\\OpenWithProgids"), kind, "")?;
             // Someone else's file type stays as it is.
             let key = CURRENT_USER.create(self.key(&format!("Classes\\{extension}")))?;
             if key.get_string("").unwrap_or_default().is_empty() {
-                key.set_string("", KIND)?;
+                key.set_string("", kind)?;
             }
         }
 
@@ -200,25 +211,26 @@ impl Place {
             return Err(error);
         }
 
-        for extension in EXTENSIONS {
+        for (extension, kind) in EXTENSIONS {
             let path = self.key(&format!("Classes\\{extension}"));
             let Ok(key) = CURRENT_USER.options().read().write().open(&path) else { continue };
-            let backup = format!("{KIND}_backup");
-            if key.get_string("").is_ok_and(|kind| kind == KIND) {
+            let backup = format!("{kind}_backup");
+            if key.get_string("").is_ok_and(|current| current == kind) {
                 // Version 0.2 kept the file type it replaced.
                 match key.get_string(&backup) {
-                    Ok(before) if !before.is_empty() && before != KIND => {
+                    Ok(before) if !before.is_empty() && before != kind => {
                         key.set_string("", before)?;
                     }
                     _ => key.remove_value("")?,
                 }
             }
             let _ = key.remove_value(&backup);
-            remove_value(&self.key(&format!("Classes\\{extension}\\OpenWithProgids")), KIND);
+            remove_value(&self.key(&format!("Classes\\{extension}\\OpenWithProgids")), kind);
         }
         remove_value(&self.key("RegisteredApplications"), NAME);
         for path in [
             self.key(&format!("Classes\\{KIND}")),
+            self.key(&format!("Classes\\{PACKAGE_KIND}")),
             self.key("Classes\\Applications\\markdown.exe"),
             self.key("MarkDown"),
             self.app_path_key(),

@@ -10,7 +10,7 @@ fn saving_without_editing_changes_nothing() {
     for sample in samples {
         std::fs::write(&path, sample).unwrap();
         let (file, text) = File::open(&path).unwrap();
-        file.save(&path, &text).unwrap();
+        file.save(&text).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), sample.as_bytes(), "{sample:?}");
     }
     std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();

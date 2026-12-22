@@ -161,3 +161,55 @@ fn the_cursor_beside_a_picture_is_as_tall_as_text() {
     assert!(beside.h <= normal.h, "{beside:?} against {normal:?}");
     assert!(beside.y > normal.y + 100.0, "at the lower edge, where the text is");
 }
+
+#[test]
+fn size_and_side_are_written_into_the_text() {
+    use markdown::editor::Editor;
+    use markdown::images::Images;
+    use markdown::layout::Engine;
+    use markdown_core::parse::Side;
+
+    let folder = std::env::temp_dir().join(format!("markdown-resize-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let pixels = image::RgbaImage::from_pixel(200, 100, image::Rgba([9, 9, 9, 255]));
+    pixels.save(folder.join("a b.png")).unwrap();
+
+    let mut images = Images::new(Arc::new(|| {}));
+    images.set_folder(Some(&folder));
+    let text = "![p](a%20b.png \"T\")\n\nwords\n";
+    let mut e = Editor::new(text.to_owned(), Engine::new(1.0), images);
+    e.resize(900.0, 600.0);
+    e.visible();
+    let rect = e.picture_rect(0).expect("drawn");
+    assert_eq!((rect.w, rect.h), (200.0, 100.0));
+    assert_eq!(e.picture_under(rect.x + 5.0, rect.y + 5.0).map(|p| p.0), Some(0));
+
+    e.set_picture_width(0, Some(100.0));
+    assert_eq!(e.text(), "<img src=\"a%20b.png\" alt=\"p\" title=\"T\" width=100>\n\nwords\n");
+    e.visible();
+    assert_eq!(e.picture_rect(0).map(|r| (r.w, r.h)), Some((100.0, 50.0)));
+    e.set_picture_side(0, Some(Side::Right));
+    assert!(e.text().contains("width=100 float=right>"), "{}", e.text());
+    e.visible();
+    assert!(e.picture_rect(0).unwrap().x > rect.x + 100.0);
+
+    // With nothing left to say it is Markdown again, unless it has a title.
+    e.set_picture_side(0, None);
+    e.set_picture_width(0, None);
+    assert_eq!(e.text(), "<img src=\"a%20b.png\" alt=\"p\" title=\"T\">\n\nwords\n");
+    e.undo();
+    e.undo();
+    e.undo();
+    e.undo();
+    assert_eq!(e.text(), text);
+
+    // Lines under it stay Markdown.
+    let mut e = Editor::new("![p](x.png)\n**bold**".to_owned(), Engine::new(1.0), Images::new(Arc::new(|| {})));
+    e.resize(900.0, 600.0);
+    e.set_picture_width(0, Some(50.0));
+    assert_eq!(e.text(), "<img src=\"x.png\" alt=\"p\" width=50>\n\n**bold**");
+    e.set_picture_width(0, None);
+    assert_eq!(e.text(), "![p](x.png)\n\n**bold**");
+
+    std::fs::remove_dir_all(folder).unwrap();
+}

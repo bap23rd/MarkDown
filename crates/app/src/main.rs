@@ -11,9 +11,11 @@ use std::time::{Duration, Instant};
 
 use markdown::assets::{self, Source};
 use markdown::layout::Rect;
+use markdown::package;
 use markdown::paint::Painter;
 use markdown::settings::Settings;
 use markdown::shell::{Command, Outcome, Shell};
+use markdown_core::parse::Side;
 use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -213,8 +215,14 @@ impl ApplicationHandler<()> for App {
             WindowEvent::CursorMoved { position, .. } => {
                 let outcome = main.shell.mouse_moved(position.x as f32, position.y as f32);
                 main.act(outcome);
-                let text = main.shell.over_text();
-                main.window.set_cursor(if text { CursorIcon::Text } else { CursorIcon::Default });
+                let icon = match main.shell.resize_corner() {
+                    Some(Side::Left) => CursorIcon::NeswResize,
+                    Some(Side::Right) => CursorIcon::NwseResize,
+                    None if main.shell.over_fold() => CursorIcon::Pointer,
+                    None if main.shell.over_text() => CursorIcon::Text,
+                    None => CursorIcon::Default,
+                };
+                main.window.set_cursor(icon);
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let outcome = match (button, state) {
@@ -362,7 +370,7 @@ impl Main {
     fn run(&mut self, command: Command) {
         match command {
             Command::Open => {
-                let paths = dialog(&self.window).pick_files().unwrap_or_default();
+                let paths = open_dialog(&self.window).pick_files().unwrap_or_default();
                 paths.iter().for_each(|path| self.open(path));
             }
             Command::OpenRecent(i) => {
@@ -382,6 +390,11 @@ impl Main {
                 }
             }
             Command::Copy => self.copy(),
+            Command::CopyPlain(flavor) => {
+                let text = self.shell.plain_copy(flavor);
+                self.set_clipboard(text);
+            }
+            Command::Export(flavor) => self.export(flavor),
             Command::Cut => {
                 self.copy();
                 self.shell.cut();
@@ -410,6 +423,10 @@ impl Main {
 
     fn copy(&mut self) {
         let text = self.shell.copied();
+        self.set_clipboard(text);
+    }
+
+    fn set_clipboard(&mut self, text: String) {
         if !text.is_empty()
             && let Some(clipboard) = self.clipboard()
         {
@@ -463,7 +480,9 @@ impl Main {
         let file = &self.shell.tab().file;
         let known = file.path.clone().filter(|_| !choose);
         let name = if file.path.is_some() { file.name() } else { "Untitled.md".into() };
-        let target = known.or_else(|| dialog(&self.window).set_file_name(name).save_file());
+        let package = file.path.as_deref().is_some_and(package::is_package);
+        let target =
+            known.or_else(|| save_dialog(&self.window, package).set_file_name(name).save_file());
         let Some(path) = target else { return false };
         match self.shell.save(path.clone()) {
             Ok(()) => true,
@@ -471,6 +490,26 @@ impl Main {
                 self.report("Could not save", &path, &error);
                 false
             }
+        }
+    }
+
+    fn export(&mut self, flavor: markdown_core::export::Flavor) {
+        let file = &self.shell.tab().file;
+        let path = file.path.clone().unwrap_or_else(|| "Untitled.mdp".into());
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        // Beside a plain file, the copy needs a name of its own.
+        let own = package::is_package(&path);
+        let name = if own { format!("{stem}.md") } else { format!("{stem} (plain).md") };
+        let mut dialog = rfd::FileDialog::new()
+            .set_parent(&self.window)
+            .add_filter("Markdown", &["md"])
+            .set_file_name(name);
+        if let Some(folder) = path.parent().filter(|f| !f.as_os_str().is_empty()) {
+            dialog = dialog.set_directory(folder);
+        }
+        let Some(target) = dialog.save_file() else { return };
+        if let Err(error) = self.shell.export(target.clone(), flavor) {
+            self.report("Could not export", &target, &error);
         }
     }
 
@@ -537,11 +576,24 @@ fn window_theme(dark: bool) -> Theme {
     if dark { Theme::Dark } else { Theme::Light }
 }
 
-fn dialog(window: &Arc<Window>) -> rfd::FileDialog {
+const MARKDOWN: &[&str] = &["md", "markdown", "mdown", "mkd", "mkdn", "txt"];
+
+fn open_dialog(window: &Arc<Window>) -> rfd::FileDialog {
+    let both: Vec<&str> = MARKDOWN.iter().copied().chain(["mdp"]).collect();
     rfd::FileDialog::new()
         .set_parent(window)
-        .add_filter("Markdown", &["md", "markdown", "mdown", "mkd", "mkdn", "txt"])
+        .add_filter("Documents", &both)
         .add_filter("All files", &["*"])
+}
+
+/// The kind the document already is comes first, and names a new one.
+fn save_dialog(window: &Arc<Window>, package: bool) -> rfd::FileDialog {
+    let mut kinds = [("Markdown", MARKDOWN), ("MarkDown package", &["mdp"][..])];
+    if package {
+        kinds.reverse();
+    }
+    let dialog = rfd::FileDialog::new().set_parent(window);
+    kinds.iter().fold(dialog, |dialog, (name, extensions)| dialog.add_filter(*name, extensions))
 }
 
 fn ms(time: Duration) -> f64 {

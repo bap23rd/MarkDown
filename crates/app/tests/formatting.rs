@@ -269,3 +269,61 @@ fn words_survive_every_command() {
         }
     }
 }
+
+#[test]
+fn tags() {
+    use Format::*;
+    toggles(Underline, "a |word| b", "a <u>|word|</u> b");
+    toggles(Superscript, "x|2|", "x<sup>|2|</sup>");
+    toggles(Highlight(Some("")), "|a b|", "<mark>|a b|</mark>");
+    toggles(Highlight(Some("green")), "|a b|", "<mark green>|a b|</mark>");
+    toggles(Colour(Some("red")), "some |word|", "some <c red>|word|</c>");
+    toggles(LetterSpacing(Some("2")), "|wide|", "<ls v=2>|wide|</ls>");
+    // The word the cursor is in.
+    check(Underline, "some wo|rd here", "some <u>wo|rd</u> here");
+    check(Underline, "some <u>wo|rd</u> here", "some wo|rd here");
+    // Nothing to put it on yet.
+    toggles(Underline, "a |", "a <u>|</u>");
+    // Another value replaces the first; none takes it off.
+    check(Colour(Some("blue")), "<c red>|word|</c>", "<c blue>|word|</c>");
+    check(Colour(None), "<c red>|word|</c>", "|word|");
+    check(Colour(None), "a |b| c", "a |b| c");
+    check(Subscript, "x<sup>|2|</sup>", "x<sub>|2|</sub>");
+    // Part of a styled stretch.
+    check(Colour(None), "<c red>one |two| three</c>", "<c red>one</c> |two| <c red>three</c>");
+    check(Colour(Some("blue")), "<c red>one |two|</c>", "<c red>one <c blue>|two|</c></c>");
+    // Tags go around marks and code, not into them.
+    check(Underline, "**|word|**", "<u>**|word|**</u>");
+    check(Underline, "a `co|de|` b", "a <u>`co|de|`</u> b");
+    check(Underline, "**bo|ld** x|", "<u>**bo|ld** x|</u>");
+    // Each paragraph on its own.
+    check(Colour(Some("red")), "|one\n\ntwo|", "<c red>|one</c>\n\n<c red>two|</c>");
+    // Spacing of lines belongs to the whole paragraph.
+    toggles(LineSpacing(Some("2")), "one |two| three", "<lh v=2>one |two| three</lh>");
+    check(LineSpacing(None), "<lh v=2>one |two</lh>", "one |two");
+}
+
+#[test]
+fn dropdown_blocks_and_breaks() {
+    use Format::*;
+    check(Dropdown, "|", "<details>\n<summary>|Title|</summary>\n\n\n\n</details>\n\n");
+    check(
+        Dropdown,
+        "a\n\n|b\n\nc|\n\nd",
+        "a\n\n<details>\n<summary>|Title|</summary>\n\nb\n\nc\n\n</details>\n\nd",
+    );
+    // In the source view it is simply a new line.
+    let mut e = editor("a|b", '|', false);
+    e.format(LineBreak);
+    assert_eq!(marked(&e, '|'), "a<br>|b");
+}
+
+#[test]
+fn styles_are_reported() {
+    use Format::*;
+    let e = editor("<c red><u>a <lh v=2>b|c</lh></u></c>", '|', false);
+    let on = e.formats();
+    for format in [Colour(Some("red")), Underline, LineSpacing(Some("2"))] {
+        assert!(on.contains(&format), "{format:?} in {on:?}");
+    }
+}

@@ -32,11 +32,22 @@ pub enum Format {
     Row,
     /// A table column to the right of the cursor.
     Column,
+    Underline,
+    Superscript,
+    Subscript,
+    /// With the value written in the tag; `None` removes it.
+    Colour(Option<&'static str>),
+    Highlight(Option<&'static str>),
+    LetterSpacing(Option<&'static str>),
+    LineSpacing(Option<&'static str>),
+    LineBreak,
+    /// A block that can be folded away under its title.
+    Dropdown,
 }
 
 /// Edits to make together. The flag says whether a cursor exactly where text is
 /// inserted ends up after it.
-type Steps = Vec<(Edit, bool)>;
+pub(super) type Steps = Vec<(Edit, bool)>;
 
 impl Editor {
     pub fn format(&mut self, format: Format) {
@@ -54,6 +65,15 @@ impl Editor {
                 let top = self.text()[..self.selection().end].trim().is_empty();
                 self.insert_block(if top { "***" } else { "---" });
             }
+            Format::Underline => self.tag("u", Some("")),
+            Format::Superscript => self.tag("sup", Some("")),
+            Format::Subscript => self.tag("sub", Some("")),
+            Format::Colour(value) => self.tag("c", value),
+            Format::Highlight(value) => self.tag("mark", value),
+            Format::LetterSpacing(value) => self.tag("ls", value),
+            Format::LineSpacing(value) => self.tag("lh", value),
+            Format::LineBreak => self.line_break(),
+            Format::Dropdown => self.dropdown_block(),
             Format::Link => self.link(),
             Format::Table => {
                 let blank = "|  |  |  |";
@@ -84,6 +104,7 @@ impl Editor {
                 found.push(format);
             }
         }
+        self.styles_on(row, &mut found);
         match row.kind {
             RowKind::Heading(level) => found.push(Format::Heading(level)),
             RowKind::Code { .. } => found.push(Format::CodeBlock),
@@ -98,7 +119,7 @@ impl Editor {
         found
     }
 
-    fn parsed(&self) -> Cow<'_, [Row]> {
+    pub(super) fn parsed(&self) -> Cow<'_, [Row]> {
         if self.engine.source_mode {
             Cow::Owned(parse::parse(self.text()))
         } else {
@@ -107,7 +128,7 @@ impl Editor {
     }
 
     /// The rows the selection touches.
-    fn chosen(&self, rows: &[Row]) -> Range<usize> {
+    pub(super) fn chosen(&self, rows: &[Row]) -> Range<usize> {
         let selection = self.selection();
         let mut first = rows.partition_point(|r| r.range.end < selection.start).min(rows.len() - 1);
         let past = rows.partition_point(|r| r.range.start < selection.end).max(first + 1);
@@ -118,7 +139,7 @@ impl Editor {
     }
 
     /// Make edits as one undo step, keeping the selection on the same text.
-    fn make(&mut self, mut steps: Steps) {
+    pub(super) fn make(&mut self, mut steps: Steps) {
         if steps.is_empty() {
             return;
         }
@@ -511,8 +532,8 @@ impl Editor {
     }
 
     /// Add a block of its own after the current one, and put the cursor in it,
-    /// or after it if there is nothing to type there.
-    fn insert_block(&mut self, block: &str) {
+    /// or after it if there is nothing to type there. Returns where it starts.
+    pub(super) fn insert_block(&mut self, block: &str) -> usize {
         let rows = self.parsed();
         let text = self.text();
         let row = &rows[self.chosen(&rows).end - 1];
@@ -552,6 +573,7 @@ impl Editor {
             self.select(after, after);
         }
         self.reveal_cursor();
+        at
     }
 
     // ---- Tables ------------------------------------------------------------
@@ -744,7 +766,7 @@ fn wrap(text: &str, content: &Content, mut span: Range<usize>, mark: &str) -> St
 }
 
 /// Where the text of a row or cell is, without prefix or heading marks.
-fn body(content: &Content) -> Range<usize> {
+pub(super) fn body(content: &Content) -> Range<usize> {
     let outside =
         |kind: &PieceKind| matches!(kind, PieceKind::Prefix | PieceKind::Syntax(None));
     let first = content.pieces.iter().find(|p| !outside(&p.kind));
@@ -755,14 +777,14 @@ fn body(content: &Content) -> Range<usize> {
     }
 }
 
-fn trimmed(text: &str, range: Range<usize>) -> Range<usize> {
+pub(super) fn trimmed(text: &str, range: Range<usize>) -> Range<usize> {
     let written = &text[range.clone()];
     let start = range.start + written.len() - written.trim_start().len();
     start..(start + written.trim().len())
 }
 
 /// The word around a cursor that is inside one, not at its edge.
-fn word_at(text: &str, at: usize) -> Option<Range<usize>> {
+pub(super) fn word_at(text: &str, at: usize) -> Option<Range<usize>> {
     let part = |c: char| c.is_alphanumeric() || c == '\'' || c == '’';
     let before = text[..at].chars().rev().take_while(|c| part(*c)).map(char::len_utf8).sum::<usize>();
     let after = text[at..].chars().take_while(|c| part(*c)).map(char::len_utf8).sum::<usize>();
@@ -803,7 +825,7 @@ fn prefix_end_of_table(text: &str, row: &Row) -> usize {
 }
 
 /// What later lines of a block need so as to stay in it.
-fn continuation(prefix: &str) -> String {
+pub(super) fn continuation(prefix: &str) -> String {
     prefix.chars().map(|c| if c == '>' { '>' } else { ' ' }).collect()
 }
 
@@ -867,11 +889,11 @@ fn is_filled(line: &str) -> bool {
     !line.chars().all(|c| c == '>' || c.is_whitespace())
 }
 
-fn filled_above(text: &str, line: usize) -> bool {
+pub(super) fn filled_above(text: &str, line: usize) -> bool {
     line > 0 && text[..line - 1].rsplit('\n').next().is_some_and(is_filled)
 }
 
-fn filled_below(text: &str, end: usize) -> bool {
+pub(super) fn filled_below(text: &str, end: usize) -> bool {
     end < text.len() && text[end + 1..].split('\n').next().is_some_and(is_filled)
 }
 

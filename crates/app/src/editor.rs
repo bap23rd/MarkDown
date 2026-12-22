@@ -1,7 +1,10 @@
 //! The editor: a document, a selection, a scroll position, and the layouts of
 //! whatever is on screen. Knows nothing about the window, so tests can drive it.
 
+mod fold;
 mod format;
+mod picture;
+mod style;
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
@@ -16,6 +19,7 @@ use crate::images::Images;
 use crate::layout::{Engine, Float, Rect, RowLayout, TextBox};
 
 pub use format::Format;
+pub use style::{COLOURS, HIGHLIGHTS, LETTER_SPACINGS, LINE_SPACINGS};
 
 /// Text column width, before scaling.
 const COLUMN: f32 = 728.0;
@@ -52,6 +56,13 @@ struct Slot {
     fingerprint: u64,
     height: f32,
     layout: Option<RowLayout>,
+    /// A dropdown's title, and whether the reader has opened or closed it.
+    summary: bool,
+    fold: Option<bool>,
+    /// Has an end to fold up to.
+    paired: bool,
+    hidden: bool,
+    depth: u8,
 }
 
 pub struct Editor {
@@ -60,6 +71,10 @@ pub struct Editor {
     pub images: Images,
     tree: Tree,
     slots: Vec<Slot>,
+    /// The first and last rows of each dropdown block.
+    folds: Vec<(usize, usize)>,
+    /// Which were open or shut, kept while the source is shown.
+    folded: Vec<Option<bool>>,
     /// Top of each row, plus the bottom of the last.
     tops: Vec<f32>,
     tops_stale: bool,
@@ -86,6 +101,8 @@ impl Editor {
             engine,
             images,
             slots: vec![],
+            folds: vec![],
+            folded: vec![],
             tops: vec![],
             tops_stale: true,
             anchor: 0,
@@ -130,6 +147,7 @@ impl Editor {
         self.anchor = anchor.min(self.text().len());
         self.head = head.min(self.text().len());
         self.column = None;
+        self.unfold_at(self.head);
     }
 
     pub fn resize(&mut self, width: f32, height: f32) {
@@ -146,8 +164,19 @@ impl Editor {
     }
 
     pub fn toggle_source(&mut self) {
+        if !self.engine.source_mode {
+            self.folded = self.slots.iter().filter(|s| s.summary).map(|s| s.fold).collect();
+        }
         self.engine.source_mode = !self.engine.source_mode;
         self.parse_all();
+        if !self.engine.source_mode {
+            let mut kept = std::mem::take(&mut self.folded).into_iter();
+            for slot in self.slots.iter_mut().filter(|s| s.summary) {
+                slot.fold = kept.next().flatten();
+            }
+            self.refold();
+        }
+        self.unfold_at(self.head);
         self.head = self.nearest_stop(self.head);
         self.anchor = self.head;
         self.reveal_cursor();
@@ -161,7 +190,7 @@ impl Editor {
         let width = self.column_width();
         for (slot, row) in self.slots.iter_mut().zip(&self.tree.rows) {
             slot.layout = None;
-            slot.height = self.engine.estimate(row, width);
+            slot.height = if slot.hidden { 0.0 } else { self.engine.estimate(row, width) };
         }
         self.tops_stale = true;
         // At the very top there is only the margin, which is not in any row.
@@ -172,7 +201,7 @@ impl Editor {
         }
     }
 
-    fn column_width(&self) -> f32 {
+    pub fn column_width(&self) -> f32 {
         let s = self.engine.scale;
         (COLUMN * s).min(self.width - 2.0 * MARGIN * s).max(80.0 * s).round()
     }
@@ -187,18 +216,20 @@ impl Editor {
         self.doc.take_change();
         self.tree = Tree::new(self.doc.text(), self.engine.source_mode);
         self.slots.clear();
-        self.replace_slots(Splice { old: 0..0, new: 0..self.tree.rows.len() });
+        self.replace_slots(Splice { old: 0..0, new: 0..self.tree.rows.len() }, false);
     }
 
     /// Catch up with edits, keeping the layouts of rows that did not change.
     fn reparse(&mut self) {
         if let Some(change) = self.doc.take_change() {
             let splice = self.tree.update(self.doc.text(), &change);
-            self.replace_slots(splice);
+            self.replace_slots(splice, true);
         }
     }
 
-    fn replace_slots(&mut self, Splice { old, new }: Splice) {
+    /// `editing` when the rows changed under someone, rather than being read
+    /// afresh.
+    fn replace_slots(&mut self, Splice { old, new }: Splice, editing: bool) {
         let text = self.doc.text();
         let rows = &self.tree.rows[new];
         let prints: Vec<u64> = rows.iter().map(|r| fingerprint(text, r)).collect();
@@ -210,15 +241,31 @@ impl Editor {
 
         let width = self.column_width();
         let changed = before..prints.len() - after;
+        // A title that was edited stays as open or shut as it was. A new one
+        // made by typing is open, so what is being written does not vanish.
+        let replaced = old.start + before..old.end - after;
+        let mut kept = self.slots[replaced.clone()].iter().filter(|s| s.summary).map(|s| s.fold);
         let fresh: Vec<Slot> = changed
-            .map(|i| Slot {
-                fingerprint: prints[i],
-                height: self.engine.estimate(&rows[i], width),
-                layout: None,
+            .map(|i| {
+                let summary = matches!(rows[i].kind, RowKind::Summary { .. });
+                let fold =
+                    if summary { kept.next().unwrap_or(editing.then_some(true)) } else { None };
+                Slot {
+                    fingerprint: prints[i],
+                    height: self.engine.estimate(&rows[i], width),
+                    layout: None,
+                    summary,
+                    fold,
+                    paired: false,
+                    hidden: false,
+                    depth: 0,
+                }
             })
             .collect();
-        self.slots.splice(old.start + before..old.end - after, fresh);
+        drop(kept);
+        self.slots.splice(replaced, fresh);
         self.tops_stale = true;
+        self.refold();
     }
 
     fn update_tops(&mut self) {
@@ -249,7 +296,11 @@ impl Editor {
 
     /// Lay out row `i` if needed. Returns how much its height changed.
     fn ensure(&mut self, i: usize) -> f32 {
-        let floats: Vec<Float> = match i.checked_sub(1) {
+        if self.slots[i].hidden {
+            return 0.0;
+        }
+        // Pictures reach past anything folded away.
+        let floats: Vec<Float> = match (0..i).rev().find(|p| !self.slots[*p].hidden) {
             Some(p) => match &self.slots[p].layout {
                 Some(layout) => layout.floats_out.clone(),
                 None => vec![],
@@ -369,7 +420,9 @@ impl Editor {
 
     /// Is this somewhere the cursor can rest?
     fn is_stop(&self, i: usize) -> bool {
-        self.tree.rows[i].kind != RowKind::Blank { gap: true }
+        let kind = &self.tree.rows[i].kind;
+        let tag = *kind == RowKind::DetailsEnd && !self.engine.source_mode;
+        *kind != RowKind::Blank { gap: true } && !tag && !self.slots[i].hidden
     }
 
     /// `position`, or the closest place to it where the cursor can rest.
@@ -379,8 +432,24 @@ impl Editor {
             return position.max(self.first_position(i));
         }
         match (0..i).rev().find(|r| self.is_stop(*r)) {
-            Some(r) => self.tree.rows[r].range.end,
+            Some(r) => self.last_position(r),
             None => position,
+        }
+    }
+
+    /// Last place to type in a row, before any closing tags.
+    fn last_position(&self, i: usize) -> usize {
+        let row = &self.tree.rows[i];
+        match row.kind {
+            RowKind::Table { .. } => row.content.last().map_or(0, |c| c.range.end),
+            RowKind::Summary { .. } if !self.engine.source_mode => {
+                let title = row.content[0]
+                    .pieces
+                    .iter()
+                    .rfind(|p| matches!(p.kind, parse::PieceKind::Text(_)));
+                title.map_or(self.first_position(i), |p| p.range.end)
+            }
+            _ => row.range.end,
         }
     }
 
@@ -469,23 +538,10 @@ impl Editor {
         start + text_box.shown.to_source(cursor.index()) - layout.base
     }
 
-    /// The picture under a point in document pixels, as its source position.
+    /// The picture under a point in document pixels, as the position after it.
     fn picture_at(&mut self, x: f32, y: f32) -> Option<usize> {
-        let near = self.row_at_y(y);
-        let left = self.column_left();
-        for i in near.saturating_sub(12)..=near {
-            let Some(layout) = &self.slots[i].layout else { continue };
-            for b in &layout.boxes {
-                let (x, y) = (x - left - b.x, y - self.tops[i] - b.y);
-                if let Some(at) = b.pictures.iter().position(|p| p.rect.contains(x, y)) {
-                    let mut images = self.tree.rows[i].content.iter().flat_map(|c| &c.pieces);
-                    let is_image =
-                        |p: &&parse::Piece| matches!(p.kind, parse::PieceKind::Image(..));
-                    return images.by_ref().filter(is_image).nth(at).map(|p| p.range.end);
-                }
-            }
-        }
-        None
+        let (at, _) = self.picture_under(x, y)?;
+        self.picture(at).map(|(_, end)| end)
     }
 
     // ---- Outline -----------------------------------------------------------
@@ -531,6 +587,7 @@ impl Editor {
 
     /// Put the cursor somewhere it can rest in this view.
     pub fn settle(&mut self) {
+        self.unfold_at(self.head);
         let head = self.nearest_stop(self.head);
         let caret = self.selection().is_empty();
         self.select(if caret { head } else { self.nearest_stop(self.anchor) }, head);
@@ -649,12 +706,13 @@ impl Editor {
 
     pub fn go(&mut self, to: Move, extend: bool) {
         let selection = self.selection();
-        let column = self.column;
         let head = match to {
             Move::Left if !extend && !selection.is_empty() => selection.start,
             Move::Right if !extend && !selection.is_empty() => selection.end,
             _ => self.target(to),
         };
+        // Read after moving, which may have just set it.
+        let column = self.column;
         self.select(if extend { self.anchor } else { head }, head);
         if matches!(to, Move::Up | Move::Down | Move::PageUp | Move::PageDown) {
             self.column = column.or(self.column);
@@ -727,10 +785,7 @@ impl Editor {
                 .find(|r| self.is_stop(*r))
                 .map_or(self.head, |r| self.first_position(r))
         } else {
-            (0..i).rev().find(|r| self.is_stop(*r)).map_or(self.head, |r| match self.tree.rows[r].kind {
-                RowKind::Table { .. } => self.tree.rows[r].content.last().map_or(0, |c| c.range.end),
-                _ => self.tree.rows[r].range.end,
-            })
+            (0..i).rev().find(|r| self.is_stop(*r)).map_or(self.head, |r| self.last_position(r))
         }
     }
 
@@ -814,6 +869,7 @@ impl Editor {
         self.doc.apply_all(Author::LOCAL, edits);
         self.doc.seal();
         self.reparse();
+        self.unfold_at(at);
         let at = self.nearest_stop(at);
         self.select(at, at);
         self.reveal_cursor();
@@ -848,11 +904,12 @@ impl Editor {
     pub fn paste(&mut self, text: &str) {
         self.doc.seal();
         let text = text.replace("\r\n", "\n");
-        if matches!(self.tree.rows[self.row_of(self.head)].kind, RowKind::Table { .. }) {
+        match self.tree.rows[self.row_of(self.head)].kind {
             // A line break would end the table.
-            self.insert(text.trim_end().replace('\n', "<br>").as_str());
-        } else {
-            self.insert(&text);
+            RowKind::Table { .. } => self.insert(text.trim_end().replace('\n', "<br>").as_str()),
+            // And a title is one line.
+            RowKind::Summary { .. } => self.insert(text.trim().replace('\n', " ").as_str()),
+            _ => self.insert(&text),
         }
         self.doc.seal();
     }
@@ -867,7 +924,11 @@ impl Editor {
         let row = &self.tree.rows[i];
         if matches!(to, Move::Left | Move::WordLeft) && !self.engine.source_mode {
             let first = self.first_position(i);
-            if head == first && first > row.range.start && row.content.len() == 1 {
+            if let RowKind::Summary { .. } = row.kind {
+                if head == first {
+                    return self.delete_block(i);
+                }
+            } else if head == first && first > row.range.start && row.content.len() == 1 {
                 // At the start of a list item or quote: remove its prefix.
                 return self.replace(row.range.start..first, "");
             }
@@ -884,6 +945,9 @@ impl Editor {
         };
         if cell(head) != cell(target) {
             return;
+        }
+        if self.crosses_block(head, target) {
+            return self.delete_at_edge(i, target);
         }
         self.replace(head.min(target)..head.max(target), "");
     }
@@ -906,7 +970,16 @@ impl Editor {
             let end = line.find(|c: char| c != '>' && c != ' ').unwrap_or(line.len());
             line[..end].to_owned()
         };
+        if self.leave_block(head) {
+            return;
+        }
+        let row = &self.tree.rows[self.row_of(head)];
+        let text = self.doc.text();
         match &row.kind {
+            RowKind::Summary { .. } => {
+                let i = self.row_of(head);
+                self.enter_block(i);
+            }
             RowKind::Table { .. } => {
                 let next = self.vertical(1.0);
                 self.select(next, next);
@@ -1011,14 +1084,15 @@ impl Editor {
 
     fn after_history(&mut self, at: usize) {
         self.reparse();
+        self.unfold_at(at);
         let at = self.nearest_stop(at);
         self.select(at, at);
         self.reveal_cursor();
     }
 
     pub fn select_all(&mut self) {
-        let end = self.text().len();
-        self.select(0, end);
+        // Without opening a dropdown that happens to be at the end.
+        (self.anchor, self.head, self.column) = (0, self.text().len(), None);
     }
 }
 
@@ -1030,6 +1104,7 @@ fn fingerprint(text: &str, row: &Row) -> u64 {
     match &row.kind {
         RowKind::Blank { gap } => gap.hash(&mut hasher),
         RowKind::Heading(level) => level.hash(&mut hasher),
+        RowKind::Summary { open } => open.hash(&mut hasher),
         _ => {}
     }
     if let Some(Marker::Number(n)) = row.marker {

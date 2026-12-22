@@ -6,6 +6,7 @@
 //! even when there is room.
 
 use super::{Command, Format, Item, MENUS, Rect, Shell, TEXT, Target, icons};
+use crate::editor::{COLOURS, HIGHLIGHTS, LETTER_SPACINGS, LINE_SPACINGS};
 use crate::paint::Painter;
 use crate::theme::Color;
 
@@ -21,6 +22,8 @@ struct Group {
     keep: usize,
     /// Show the arrow even when there is room for the buttons.
     more: bool,
+    /// No dividing line before it.
+    joined: bool,
     /// What drops down; `None` is a dividing line.
     menu: &'static [Option<Command>],
 }
@@ -30,20 +33,76 @@ const fn format(format: Format) -> Command {
 }
 
 const TEXT_STYLE: usize = 0;
-const HEADINGS: usize = 1;
-const LISTS: usize = 2;
-const BLOCKS: usize = 3;
-const INSERT: usize = 4;
-const TABLE: usize = 5;
+const HEADINGS: usize = 4;
+const LISTS: usize = 5;
+const BLOCKS: usize = 6;
+const INSERT: usize = 7;
+const TABLE: usize = 8;
+const SPACING: usize = 3;
 
-const GROUPS: [Group; 6] = [
+/// A menu of the values a style can take, headed by the way to remove it.
+macro_rules! values {
+    ($format:ident, $list:ident, $($i:literal)*) => {
+        &[Some(format(Format::$format(None))), None, $(Some(format(Format::$format(Some($list[$i].0))))),*]
+    };
+}
+
+const GROUPS: [Group; 9] = [
     Group {
         name: "Text Style",
         icon: icons::TEXT,
         buttons: &[format(Format::Bold), format(Format::Italic), format(Format::Strike)],
         keep: 2,
         more: true,
-        menu: &[Some(format(Format::Strike)), Some(format(Format::Code))],
+        joined: false,
+        menu: &[
+            Some(format(Format::Strike)),
+            Some(format(Format::Underline)),
+            Some(format(Format::Code)),
+            Some(format(Format::Superscript)),
+            Some(format(Format::Subscript)),
+        ],
+    },
+    // Menus only.
+    Group {
+        name: "Colour",
+        icon: icons::COLOUR,
+        buttons: &[],
+        keep: 0,
+        more: false,
+        joined: false,
+        menu: values!(Colour, COLOURS, 0 1 2 3 4 5 6),
+    },
+    Group {
+        name: "Highlight",
+        icon: icons::HIGHLIGHT,
+        buttons: &[],
+        keep: 0,
+        more: false,
+        joined: true,
+        menu: values!(Highlight, HIGHLIGHTS, 0 1 2 3 4),
+    },
+    Group {
+        name: "Spacing",
+        icon: icons::SPACING,
+        buttons: &[],
+        keep: 0,
+        more: false,
+        joined: true,
+        // Letters first, then lines; each list is headed by the way back.
+        menu: &[
+            Some(format(Format::LetterSpacing(None))),
+            Some(format(Format::LetterSpacing(Some(LETTER_SPACINGS[0].0)))),
+            Some(format(Format::LetterSpacing(Some(LETTER_SPACINGS[1].0)))),
+            Some(format(Format::LetterSpacing(Some(LETTER_SPACINGS[2].0)))),
+            Some(format(Format::LetterSpacing(Some(LETTER_SPACINGS[3].0)))),
+            None,
+            Some(format(Format::LineSpacing(None))),
+            Some(format(Format::LineSpacing(Some(LINE_SPACINGS[0].0)))),
+            Some(format(Format::LineSpacing(Some(LINE_SPACINGS[1].0)))),
+            Some(format(Format::LineSpacing(Some(LINE_SPACINGS[2].0)))),
+            Some(format(Format::LineSpacing(Some(LINE_SPACINGS[3].0)))),
+        ],
     },
     Group {
         name: "Headings",
@@ -55,6 +114,7 @@ const GROUPS: [Group; 6] = [
         ],
         keep: 0,
         more: true,
+        joined: false,
         menu: &[
             Some(format(Format::Heading(0))),
             None,
@@ -72,6 +132,7 @@ const GROUPS: [Group; 6] = [
         buttons: &[format(Format::Bullets), format(Format::Numbers), format(Format::Tasks)],
         keep: 0,
         more: false,
+        joined: false,
         menu: &[
             Some(format(Format::Bullets)),
             Some(format(Format::Numbers)),
@@ -85,6 +146,7 @@ const GROUPS: [Group; 6] = [
         buttons: &[format(Format::Quote), format(Format::CodeBlock), format(Format::Divider)],
         keep: 0,
         more: false,
+        joined: false,
         menu: &[],
     },
     Group {
@@ -92,15 +154,18 @@ const GROUPS: [Group; 6] = [
         icon: icons::INSERT,
         buttons: &[format(Format::Link), Command::Picture, format(Format::Table)],
         keep: 0,
-        more: false,
+        more: true,
+        joined: false,
         menu: &[
             Some(format(Format::Link)),
             Some(Command::Picture),
             Some(format(Format::Table)),
             None,
+            Some(format(Format::LineBreak)),
             Some(format(Format::Quote)),
             Some(format(Format::CodeBlock)),
             Some(format(Format::Divider)),
+            Some(format(Format::Dropdown)),
         ],
     },
     // Only shown with the cursor in a table.
@@ -110,12 +175,18 @@ const GROUPS: [Group; 6] = [
         buttons: &[format(Format::Row), format(Format::Column)],
         keep: 0,
         more: false,
+        joined: false,
         menu: &[Some(format(Format::Row)), Some(format(Format::Column))],
     },
 ];
 
 /// Groups to collapse, in order, until the rest fits.
 const COLLAPSE: [&[usize]; 5] = [&[BLOCKS, INSERT], &[TABLE], &[TEXT_STYLE], &[LISTS], &[HEADINGS]];
+
+/// Groups with no buttons of their own are always a menu.
+fn closed(g: usize, collapsed: &[bool; GROUPS.len()]) -> bool {
+    collapsed[g] || GROUPS[g].buttons.is_empty()
+}
 
 #[derive(Clone, Copy)]
 enum Part {
@@ -144,12 +215,12 @@ fn parts(collapsed: [bool; GROUPS.len()], in_table: bool) -> Vec<Part> {
         if (g == TABLE && !in_table) || (g == BLOCKS && collapsed[g]) {
             continue;
         }
-        if g > 0 {
+        if g > 0 && !group.joined {
             parts.push(Part::Line);
         }
         let shown = if collapsed[g] { group.keep } else { group.buttons.len() };
         parts.extend(group.buttons[..shown].iter().map(|c| Part::Button(*c)));
-        if collapsed[g] {
+        if closed(g, &collapsed) {
             parts.push(Part::Drop(g));
         } else if group.more {
             parts.push(Part::Arrow(g));
@@ -258,12 +329,30 @@ impl Shell {
             let checked = match command {
                 Command::Format(Format::Heading(0)) => plain,
                 Command::Format(Format::Row) => false,
+                // The ways back are on when nothing else is.
+                Command::Format(Format::Colour(None)) => !on.iter().any(|f| matches!(f, Format::Colour(_))),
+                Command::Format(Format::Highlight(None)) => {
+                    !on.iter().any(|f| matches!(f, Format::Highlight(_)))
+                }
+                Command::Format(Format::LetterSpacing(None)) => {
+                    !on.iter().any(|f| matches!(f, Format::LetterSpacing(_)))
+                }
+                Command::Format(Format::LineSpacing(None)) => {
+                    !on.iter().any(|f| matches!(f, Format::LineSpacing(_)))
+                }
                 Command::Format(format) => on.contains(format),
                 _ => false,
             };
             Item::Entry { label, keys, command: *command, checked }
         };
-        GROUPS[group].menu.iter().map(|c| c.as_ref().map_or(Item::Line, entry)).collect()
+        let mut items: Vec<Item> =
+            GROUPS[group].menu.iter().map(|c| c.as_ref().map_or(Item::Line, entry)).collect();
+        if group == SPACING {
+            let second = items.iter().position(|i| matches!(i, Item::Line)).map_or(0, |i| i + 1);
+            items.insert(second, Item::Heading("Lines"));
+            items.insert(0, Item::Heading("Letters"));
+        }
+        items
     }
 
     /// The name of the button under the mouse, just below it.
@@ -318,6 +407,8 @@ fn icon(command: Command) -> &'static str {
             Format::Table => icons::TABLE,
             Format::Row => icons::ROWS,
             Format::Column => icons::COLUMNS,
+            // Only in menus, where there are no icons.
+            _ => "",
         },
         _ => "",
     }

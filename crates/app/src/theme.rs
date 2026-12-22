@@ -77,6 +77,16 @@ impl CodeColors {
 impl Theme {
     /// A colour chosen in the document, lightened if a dark background would
     /// make it hard to read. Colours are usually picked against white.
+    /// A wash of `color` to put behind text.
+    pub fn tint(&self, color: Color) -> Color {
+        let share = 0.28;
+        let mix = |under: u8, over: u8| {
+            (f32::from(under) * (1.0 - share) + f32::from(over) * share).round() as u8
+        };
+        let under = self.background;
+        Color::rgb(mix(under.r, color.r), mix(under.g, color.g), mix(under.b, color.b))
+    }
+
     pub fn readable(&self, color: Color) -> Color {
         let background = self.background.brightness();
         if background > 0.4 {

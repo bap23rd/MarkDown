@@ -2,6 +2,10 @@
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::assets::Home;
+use crate::package::{self, Package};
 
 /// A file's text plus what is needed to write it back exactly as it was.
 #[derive(Clone, Debug, Default)]
@@ -10,13 +14,22 @@ pub struct File {
     /// Every line ended with CR LF, so the editor works with plain LF.
     windows_lines: bool,
     byte_order_mark: bool,
+    /// Set for a `.mdp`: where it is unpacked.
+    package: Option<Arc<Package>>,
 }
 
 const BOM: &str = "\u{FEFF}";
 
 impl File {
     pub fn open(path: &Path) -> io::Result<(Self, String)> {
-        let bytes = std::fs::read(path)?;
+        let mut bytes = std::fs::read(path)?;
+        let package = if package::is_package(path) {
+            let package = Package::new()?;
+            bytes = package.unpack(&bytes)?;
+            Some(Arc::new(package))
+        } else {
+            None
+        };
         let text = String::from_utf8(bytes)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "This is not a UTF-8 text file."))?;
         let (byte_order_mark, text) = match text.strip_prefix(BOM) {
@@ -28,12 +41,38 @@ impl File {
         let breaks = text.matches('\n').count();
         let windows_lines = breaks > 0 && breaks == text.matches("\r\n").count();
         let text = if windows_lines { text.replace("\r\n", "\n") } else { text };
-        Ok((Self { path: Some(path.to_owned()), windows_lines, byte_order_mark }, text))
+        Ok((Self { path: Some(path.to_owned()), windows_lines, byte_order_mark, package }, text))
     }
 
-    /// Write to a temporary file first, so a crash or full disk cannot destroy
-    /// the previous version.
-    pub fn save(&self, path: &Path, text: &str) -> io::Result<()> {
+    /// Where the document's pictures are. `holding` is for one with no file.
+    pub fn home(&self, holding: &Path) -> Home {
+        match (&self.package, &self.path) {
+            (Some(package), _) => Home::inside(package.folder()),
+            (None, Some(path)) => Home::beside(path),
+            (None, None) => Home::unsaved(holding),
+        }
+    }
+
+    /// The folder that relative links start from.
+    pub fn folder(&self) -> Option<&Path> {
+        match &self.package {
+            Some(package) => Some(package.folder()),
+            None => self.path.as_deref().and_then(Path::parent),
+        }
+    }
+
+    /// What this file would be if saved as `path`. Nothing is written.
+    pub fn moved_to(&self, path: &Path) -> io::Result<Self> {
+        let package = match (package::is_package(path), &self.package) {
+            (false, _) => None,
+            (true, Some(package)) => Some(package.clone()),
+            (true, None) => Some(Arc::new(Package::new()?)),
+        };
+        Ok(Self { path: Some(path.to_owned()), package, ..self.clone() })
+    }
+
+    /// The text as it is written: line endings and byte order mark restored.
+    pub fn encode(&self, text: &str) -> Vec<u8> {
         let mut out = String::with_capacity(text.len() + 3);
         if self.byte_order_mark {
             out.push_str(BOM);
@@ -43,23 +82,39 @@ impl File {
         } else {
             out.push_str(text);
         }
-        let mut name = path.file_name().unwrap_or_default().to_owned();
-        name.push(".saving");
-        let temporary = path.with_file_name(name);
-        let result = std::fs::File::create(&temporary)
-            .and_then(|mut file| {
-                file.write_all(out.as_bytes())?;
-                file.sync_all()
-            })
-            .and_then(|()| std::fs::rename(&temporary, path));
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temporary);
+        out.into_bytes()
+    }
+
+    /// Write `text` to this file's path.
+    pub fn save(&self, text: &str) -> io::Result<()> {
+        let path = self.path.as_deref().ok_or_else(|| io::Error::other("no file chosen"))?;
+        let mut bytes = self.encode(text);
+        if let Some(package) = &self.package {
+            bytes = package.pack(&bytes)?;
         }
-        result
+        write(path, &bytes)
     }
 
     pub fn name(&self) -> String {
         let name = self.path.as_ref().and_then(|p| p.file_name());
         name.map_or("Untitled".into(), |n| n.to_string_lossy().into_owned())
     }
+}
+
+/// Write to a temporary file first, so a crash or full disk cannot destroy the
+/// previous version.
+pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(".saving");
+    let temporary = path.with_file_name(name);
+    let result = std::fs::File::create(&temporary)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
 }

@@ -61,6 +61,8 @@ pub struct Float {
 
 #[derive(Clone, Debug)]
 pub struct Picture {
+    /// Which of the text's pictures it is, in source order.
+    pub id: usize,
     pub rect: Rect,
     pub path: Option<PathBuf>,
     pub alt: String,
@@ -203,6 +205,9 @@ impl Engine {
             RowKind::Blank { gap: true } if !self.source_mode => {
                 out.height = self.gap();
             }
+            RowKind::DetailsEnd if !self.source_mode => {
+                out.height = self.gap();
+            }
             RowKind::Table { align } => {
                 let top = clear(&mut floats);
                 self.table(text, row, align, cursor, inner, top, images, &mut out);
@@ -210,6 +215,9 @@ impl Engine {
             kind => {
                 let boxed = matches!(kind, RowKind::Code { .. });
                 let (pad_x, pad_y) = if boxed { (14.0 * s, 11.0 * s) } else { (0.0, 0.0) };
+                // Room for the triangle beside a dropdown's title.
+                let title = matches!(kind, RowKind::Summary { .. }) && !self.source_mode;
+                let before = if title { 20.0 * s } else { pad_x };
                 let above = match kind {
                     RowKind::Heading(1 | 2) if base > 0 => 12.0 * s,
                     RowKind::Heading(_) if base > 0 => 6.0 * s,
@@ -222,14 +230,14 @@ impl Engine {
                     .collect();
                 let flow = Flow {
                     kind,
-                    width: inner - 2.0 * pad_x,
+                    width: inner - before - pad_x,
                     align: Align::Left,
                     header: false,
                     floats: &shifted,
                 };
                 let (mut text_box, height, added) =
                     self.flow(text, &row.content[0], cursor, flow, images);
-                text_box.x = out.indent + pad_x;
+                text_box.x = out.indent + before;
                 text_box.y = top + pad_y;
                 let below = if *kind == RowKind::Heading(1) { 5.0 * s } else { 0.0 };
                 out.height = (top + height + 2.0 * pad_y + below).round();
@@ -421,7 +429,8 @@ impl Engine {
                         floats.push(float);
                         added.push(float);
                         let rect = Rect { x, y: top + offset, w: *w, h: *h };
-                        pictures.push(images.picture(image, rect));
+                        let id = found.id as usize;
+                        pictures.push(Picture { id, ..images.picture(image, rect) });
                     }
                     // Only happens with a height limit, which is never set.
                     Some(YieldData::MaxHeightExceeded(_)) | None => break,
@@ -435,7 +444,8 @@ impl Engine {
             for item in line.items() {
                 if let PositionedLayoutItem::InlineBox(b) = item {
                     let rect = Rect { x: b.x, y: b.y, w: b.width, h: b.height };
-                    pictures.push(images.picture(&placed[b.id as usize].0, rect));
+                    let id = b.id as usize;
+                    pictures.push(Picture { id, ..images.picture(&placed[id].0, rect) });
                 }
             }
         }
@@ -474,7 +484,13 @@ impl Engine {
             _ => TEXT_SIZE,
         };
         let heading = matches!(kind, RowKind::Heading(_));
-        let line_height = if heading { 1.35 } else { LINE_HEIGHT };
+        // A spacing tag anywhere in a paragraph spaces all of it.
+        let spaced = shown.styles.iter().map(|(_, s)| s.line_spacing).fold(0.0, f32::max);
+        let line_height = match () {
+            _ if spaced > 0.0 && !self.source_mode => spaced,
+            _ if heading => 1.35,
+            _ => LINE_HEIGHT,
+        };
         let theme = self.theme;
 
         let mut placed = vec![];
@@ -489,7 +505,7 @@ impl Engine {
         builder.push_default(StyleProperty::FontSize(size * s));
         builder.push_default(LineHeight::Absolute((size * line_height * s).round()));
         builder.push_default(StyleProperty::Brush(Ink { color: theme.text, background: None }));
-        if heading || header {
+        if heading || header || matches!(kind, RowKind::Summary { .. }) {
             builder.push_default(FontWeight::SEMI_BOLD);
         }
         for (range, style) in &shown.styles {
@@ -589,7 +605,13 @@ fn apply(
         ink.color = theme.muted;
     }
     if style.mark {
-        ink.background = Some(theme.mark);
+        let own = style.mark_color.map(|[r, g, b]| theme.tint(Color::rgb(r, g, b)));
+        ink.background = Some(own.unwrap_or(theme.mark));
+    }
+    if style.raise != 0 {
+        let align = if style.raise > 0 { VerticalAlign::SUPER } else { VerticalAlign::SUB };
+        builder.push(StyleProperty::VerticalAlign(align), range.clone());
+        builder.push(StyleProperty::FontSize(size * 0.72), range.clone());
     }
     if style.code && !mono {
         builder.push(StyleProperty::FontFamily(FontFamily::from(FONT_MONO)), range.clone());

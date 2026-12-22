@@ -132,7 +132,7 @@ mod tests {
     fn updating_matches_parsing_from_scratch() {
         let bits = [
             "*", "**", "`", "```\n", "\n", "\n\n", "\n\n", "> ", "- ", "1. ", "# ", "|", "---\n",
-            "[a]", "]: b", "](c)", "<c red>", "</c>", "<img src=a>", "a", "é", "word ", "    ",
+            "[a]", "]: b", "](c)", "<c red>", "</c>", "<img src=a>", "<details>\n<summary>t</summary>\n\n", "</details>\n", "a", "é", "word ", "    ",
             "&amp;", "[ ] ", "\r\n", "\t", "=", "<!--", "-->", "<div>\n", "| a | b |\n|---|---|\n",
             "\n\ntext\n\n", "\n\ntext\n\n", "\n\n# head\n\n", "\n\ntext\n\n", "~~~\n", "...\n",
         ];

@@ -159,6 +159,29 @@ mod tests {
     }
 
     #[test]
+    fn dropdown_rows() {
+        let text = "<details open>\n<summary>More *here*</summary>\n\nIn\n\n</details>\n\n> <details><summary>q</summary>\n\n> </details>";
+        let rows = check_tiling(text);
+        let kinds: Vec<&RowKind> =
+            rows.iter().map(|r| &r.kind).filter(|k| !matches!(k, RowKind::Blank { .. })).collect();
+        assert_eq!(
+            kinds,
+            [
+                &RowKind::Summary { open: true },
+                &RowKind::Paragraph,
+                &RowKind::DetailsEnd,
+                &RowKind::Summary { open: false },
+                &RowKind::DetailsEnd,
+            ]
+        );
+        assert_eq!(show(text, &rows[0].content[0], None).text, "More *here*");
+        // Anything else stays as written.
+        for text in ["<details>\n<summary>a</summary>\nbody\n</details>", "<details>\n\nx"] {
+            assert_eq!(check_tiling(text)[0].kind, RowKind::Raw);
+        }
+    }
+
+    #[test]
     fn syntax_hides_until_the_cursor_touches_it() {
         let text = "a **bold** and *it*";
         assert_eq!(shown(text, None), ["a bold and it"]);

@@ -5,6 +5,7 @@
 
 mod icons;
 mod panes;
+mod pictures;
 mod toolbar;
 
 use std::path::{Path, PathBuf};
@@ -13,8 +14,14 @@ use std::time::{Duration, Instant};
 
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
-use crate::assets;
-use crate::editor::{Editor, Format, Heading, Move};
+use markdown_core::export::{self, Flavor};
+use markdown_core::parse::Side;
+use markdown_core::tags;
+
+use crate::assets::{self, Home};
+use crate::editor::{
+    COLOURS, Editor, Format, HIGHLIGHTS, Heading, LETTER_SPACINGS, LINE_SPACINGS, Move,
+};
 use crate::field::Field;
 use crate::file::File;
 use crate::find;
@@ -22,7 +29,7 @@ use crate::images::Images;
 use crate::layout::{Engine, Rect};
 use crate::paint::{Painter, scroll_thumb};
 use crate::settings::Settings;
-use crate::theme::{self, Theme};
+use crate::theme::{self, Color, Theme};
 
 pub use panes::View;
 
@@ -62,6 +69,10 @@ pub enum Command {
     Format(Format),
     /// Choose a picture to add.
     Picture,
+    /// Save a plain Markdown copy.
+    Export(Flavor),
+    /// Copy as plain Markdown.
+    CopyPlain(Flavor),
     Find,
     Replace,
     /// Switch between source and page.
@@ -108,6 +119,11 @@ pub enum Target {
     Heading(usize),
     /// The outline, between headings.
     Outline,
+    /// The corner of a picture.
+    Resize,
+    /// Buttons on a picture.
+    Wrap(Option<Side>),
+    FullSize,
     /// Interface that does nothing, but is not the page either.
     Nothing,
 }
@@ -180,6 +196,9 @@ pub struct Shell {
     last_click: Option<Instant>,
     /// Where in the scroll bar's thumb it was grabbed.
     scroll_grab: Option<f32>,
+    /// Where the picture with controls on it starts.
+    picture: Option<usize>,
+    resize: Option<pictures::Resize>,
 }
 
 impl Shell {
@@ -204,6 +223,8 @@ impl Shell {
             clicks: 0,
             last_click: None,
             scroll_grab: None,
+            picture: None,
+            resize: None,
         };
         shell.add_tab(String::new(), File::default());
         shell
@@ -221,7 +242,7 @@ impl Shell {
 
     fn add_tab(&mut self, text: String, file: File) {
         let mut images = Images::new(self.wake.clone());
-        images.set_document(file.path.as_deref());
+        images.set_folder(file.folder());
         let editor = Editor::new(text, self.ui.another(), images);
         let tab = Tab {
             editor,
@@ -272,8 +293,11 @@ impl Shell {
         let tab = self.tab();
         let old = tab.file.path.as_deref();
         let moves = old.is_none_or(|old| !same_path(old, &path));
+        let mut file = if moves { tab.file.moved_to(&path)? } else { tab.file.clone() };
+        file.path = Some(path.clone());
         let edits = if moves {
-            assets::bring_along(tab.editor.text(), old, &path, &holding)?
+            let (from, to) = (tab.file.home(&holding), file.home(&holding));
+            assets::bring_along(tab.editor.text(), &from, &to, &holding)?
         } else {
             vec![]
         };
@@ -281,29 +305,55 @@ impl Shell {
         if amended {
             tab.editor.amend(edits);
         }
-        if let Err(error) = tab.file.save(&path, tab.editor.text()) {
+        if let Err(error) = file.save(tab.editor.text()) {
             if amended {
                 tab.editor.undo();
             }
             return Err(error);
         }
         tab.editor.doc.mark_saved();
-        if tab.file.path.as_ref() != Some(&path) {
+        tab.file = file;
+        if moves {
+            let folder = tab.file.folder().map(Path::to_owned);
             for editor in tab.editors() {
-                editor.images.set_document(Some(&path));
+                editor.images.set_folder(folder.as_deref());
                 editor.forget_layouts();
             }
-            tab.file.path = Some(path.clone());
         }
         self.settings.remember(&path);
         Ok(())
+    }
+
+    /// Write a plain Markdown copy of the active document to `path`.
+    pub fn export(&mut self, path: PathBuf, flavor: Flavor) -> std::io::Result<()> {
+        let holding = self.settings.holding_folder();
+        let tab = self.tab();
+        if tab.file.path.as_ref().is_some_and(|own| same_path(own, &path)) {
+            let advice = "Choose another name, so that the original keeps its formatting.";
+            return Err(std::io::Error::other(advice));
+        }
+        let (from, to) = (tab.file.home(&holding), Home::beside(&path));
+        let text = assets::export(tab.editor.text(), flavor, &from, &to, &holding)?;
+        crate::file::write(&path, &tab.file.encode(&text))
+    }
+
+    /// The selection, or the whole document, as plain Markdown.
+    pub fn plain_copy(&mut self, flavor: Flavor) -> String {
+        let editor = self.editor();
+        let text = editor.text();
+        let mut range = editor.selection();
+        if range.is_empty() {
+            range = 0..text.len();
+        }
+        let edits = export::plain(text, flavor, &mut |_, _| None);
+        export::render(text, range, &edits)
     }
 
     /// Add a picture at the cursor of the active document.
     pub fn add_picture(&mut self, source: assets::Source) -> std::io::Result<()> {
         let holding = self.settings.holding_folder();
         let tab = self.tab();
-        let markdown = assets::add(source, tab.file.path.as_deref(), &holding)?;
+        let markdown = assets::add(source, &tab.file.home(&holding))?;
         tab.editor.insert_picture(&markdown);
         self.focus = Focus::Page;
         Ok(())
@@ -333,6 +383,7 @@ impl Shell {
     pub fn show_tab(&mut self, i: usize) {
         self.active = i.min(self.tabs.len() - 1);
         self.editor().dragging = false;
+        (self.picture, self.resize) = (None, None);
         if let Some(find) = &mut self.find {
             find.from = 0;
             find.message = None;
@@ -455,7 +506,9 @@ impl Shell {
             | Command::Cut
             | Command::Copy
             | Command::Paste
-            | Command::Picture => return Outcome::Ask(command),
+            | Command::Picture
+            | Command::Export(_)
+            | Command::CopyPlain(_) => return Outcome::Ask(command),
         }
         Outcome::Done
     }
@@ -474,6 +527,7 @@ impl Shell {
             ("v", _) => Command::Paste,
             ("a", false) => Command::SelectAll,
             ("b", false) => Command::Format(Format::Bold),
+            ("u", false) => Command::Format(Format::Underline),
             ("i", false) => Command::Format(Format::Italic),
             ("x", true) => Command::Format(Format::Strike),
             ("e", false) => Command::Format(Format::Code),
@@ -520,6 +574,9 @@ impl Shell {
                     entry("Save", "Ctrl+S", Command::Save),
                     entry("Save As…", "Ctrl+Shift+S", Command::SaveAs),
                     Item::Line,
+                    entry("Export as Clean Markdown…", "", Command::Export(Flavor::Clean)),
+                    entry("Export as Compatible Markdown…", "", Command::Export(Flavor::Compatible)),
+                    Item::Line,
                 ];
                 if !self.settings.recent.is_empty() {
                     items.push(Item::Heading("Recent"));
@@ -540,6 +597,8 @@ impl Shell {
                 entry("Cut", "Ctrl+X", Command::Cut),
                 entry("Copy", "Ctrl+C", Command::Copy),
                 entry("Paste", "Ctrl+V", Command::Paste),
+                entry("Copy as Clean Markdown", "", Command::CopyPlain(Flavor::Clean)),
+                entry("Copy as Compatible Markdown", "", Command::CopyPlain(Flavor::Compatible)),
                 entry("Select All", "Ctrl+A", Command::SelectAll),
                 Item::Line,
                 entry("Find…", "Ctrl+F", Command::Find),
@@ -554,6 +613,7 @@ impl Shell {
                     format("Bold", "Ctrl+B", Format::Bold),
                     format("Italic", "Ctrl+I", Format::Italic),
                     format("Strikethrough", "Ctrl+Shift+X", Format::Strike),
+                    format("Underline", "Ctrl+U", Format::Underline),
                     format("Code", "Ctrl+E", Format::Code),
                     Item::Line,
                     format("Heading 1", "Ctrl+1", Format::Heading(1)),
@@ -608,7 +668,20 @@ impl Shell {
 
     /// Name and keys of a formatting command, for its button.
     fn name_of(&self, command: Command) -> Option<(String, &'static str)> {
+        let plain = |label: &str| Some((label.to_owned(), ""));
+        let named = |value: Option<&str>, list: &[(&str, &str)], none: &str| {
+            let found = value.and_then(|v| list.iter().find(|(w, _)| *w == v));
+            Some((found.map_or(none, |(_, name)| *name).to_owned(), ""))
+        };
         match command {
+            Command::Format(Format::Superscript) => return plain("Superscript"),
+            Command::Format(Format::Subscript) => return plain("Subscript"),
+            Command::Format(Format::LineBreak) => return Some(("Line Break".into(), "Shift+Enter")),
+            Command::Format(Format::Dropdown) => return plain("Dropdown Block"),
+            Command::Format(Format::Colour(v)) => return named(v, &COLOURS, "No Colour"),
+            Command::Format(Format::Highlight(v)) => return named(v, &HIGHLIGHTS, "No Highlight"),
+            Command::Format(Format::LetterSpacing(v)) => return named(v, &LETTER_SPACINGS, "Normal"),
+            Command::Format(Format::LineSpacing(v)) => return named(v, &LINE_SPACINGS, "Normal"),
             // Only in the menu while they can be used.
             Command::Format(Format::Row) => return Some(("Add Row Below".into(), "")),
             Command::Format(Format::Column) => return Some(("Add Column Right".into(), "")),
@@ -749,6 +822,8 @@ impl Shell {
     pub fn key(&mut self, key: &Key, text: Option<&str>, modifiers: ModifiersState) -> Outcome {
         let (ctrl, shift) = (modifiers.control_key(), modifiers.shift_key());
         let alt = modifiers.alt_key();
+        // Typing moves things from under the mouse.
+        self.picture = None;
         if self.menu.is_some()
             && let Some(outcome) = self.menu_key(key)
         {
@@ -930,6 +1005,18 @@ impl Shell {
         self.hot.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, t)| *t)
     }
 
+    /// Is the mouse over the triangle that opens a dropdown?
+    pub fn over_fold(&mut self) -> bool {
+        let (x, y) = self.mouse;
+        let page = self.page();
+        if self.menu.is_some() || self.target(x, y).is_some() || !page.contains(x, y) {
+            return false;
+        }
+        let editor = self.editor();
+        let y = y - page.y + editor.scroll;
+        editor.triangle_at(x - page.x, y).is_some()
+    }
+
     /// Is the mouse over something to type in?
     pub fn over_text(&self) -> bool {
         let (x, y) = self.mouse;
@@ -1016,6 +1103,9 @@ impl Shell {
             Target::ReplaceOne => self.replace_one(),
             Target::ReplaceAll => self.replace_all(),
             Target::CloseFind => self.close_find(),
+            Target::Resize => self.start_resize(),
+            Target::Wrap(side) => self.wrap_picture(side),
+            Target::FullSize => self.picture_full_size(),
         }
         Outcome::Done
     }
@@ -1030,6 +1120,11 @@ impl Shell {
             let inside = y >= thumb.y && y < thumb.y + thumb.h;
             self.scroll_grab = Some(if inside { y - thumb.y } else { thumb.h / 2.0 });
             self.drag_scroll(y);
+            return Outcome::Done;
+        }
+        let editor = self.editor();
+        if let Some(row) = editor.triangle_at(x, y + editor.scroll) {
+            editor.toggle_fold(row);
             return Outcome::Done;
         }
         let again = self.last_click.is_some_and(|t| t.elapsed() < DOUBLE_CLICK);
@@ -1063,6 +1158,9 @@ impl Shell {
             self.clicks = 0;
         }
         self.mouse = (x, y);
+        if let Some(outcome) = self.drag_resize() {
+            return outcome;
+        }
         let page = self.page();
         if self.scroll_grab.is_some() {
             self.drag_scroll(y - page.y);
@@ -1078,7 +1176,9 @@ impl Shell {
             return Outcome::Done;
         }
         let hover = self.target(x, y);
-        if hover == self.hover {
+        let picture = self.picture_at_mouse(hover);
+        let same_picture = std::mem::replace(&mut self.picture, picture) == picture;
+        if hover == self.hover && same_picture {
             return Outcome::Ignored;
         }
         self.hover = hover;
@@ -1097,6 +1197,9 @@ impl Shell {
 
     pub fn mouse_up(&mut self) -> Outcome {
         self.scroll_grab = None;
+        if self.end_resize() {
+            return Outcome::Done;
+        }
         if std::mem::take(&mut self.editor().dragging) { Outcome::Done } else { Outcome::Ignored }
     }
 
@@ -1104,6 +1207,8 @@ impl Shell {
         if self.menu.is_some() {
             return;
         }
+        // What was under the mouse has moved away.
+        self.picture = None;
         match self.target(self.mouse.0, self.mouse.1) {
             Some(Target::Heading(_) | Target::Outline) => {
                 let outline = &mut self.tab().outline;
@@ -1168,6 +1273,7 @@ impl Shell {
         let theme = self.ui.theme;
         painter.begin(theme.background);
         self.draw_pages(painter);
+        self.draw_picture_controls(painter);
         self.draw_outline(painter, self.document_area());
         self.draw_toolbar(painter);
         self.draw_tabs(painter);
@@ -1266,7 +1372,7 @@ impl Shell {
                 Item::Heading(text) => {
                     self.label(painter, text, place.x + self.px(24.0), place, true);
                 }
-                Item::Entry { label, keys, checked, .. } => {
+                Item::Entry { label, keys, checked, command } => {
                     if chosen == Some(i) {
                         painter.rounded(place, self.px(4.0), theme.active);
                     }
@@ -1275,6 +1381,12 @@ impl Shell {
                         let u = self.ui.scale;
                         let tick = [(x, y), (x + 3.5 * u, y + 3.5 * u), (x + 10.0 * u, y - 4.0 * u)];
                         painter.line(&tick, 1.5 * u, theme.text);
+                    }
+                    if let Some(color) = self.swatch(*command) {
+                        let size = self.px(12.0);
+                        let x = place.x + place.w - size - self.px(10.0);
+                        let y = (place.y + (place.h - size) / 2.0).round();
+                        painter.rounded(Rect { x, y, w: size, h: size }, self.px(3.0), color);
                     }
                     let keys = self.ui.label(keys, TEXT, theme.muted);
                     let right = place.x + place.w - self.px(10.0) - keys.width();
@@ -1286,6 +1398,21 @@ impl Shell {
                 }
             }
         }
+    }
+
+    /// The colour a menu entry stands for, as the page would show it.
+    fn swatch(&self, command: Command) -> Option<Color> {
+        let theme = self.ui.theme;
+        let [r, g, b] = match command {
+            Command::Format(Format::Colour(Some(value))) => tags::color(value)?,
+            Command::Format(Format::Highlight(Some(value))) => {
+                return Some(tags::color(value).map_or(theme.mark, |[r, g, b]| {
+                    theme.tint(Color::rgb(r, g, b))
+                }));
+            }
+            _ => return None,
+        };
+        Some(theme.readable(Color::rgb(r, g, b)))
     }
 
     fn draw_tabs(&mut self, painter: &mut Painter) {

@@ -521,7 +521,9 @@ fn split_halves_scroll_together() {
     assert!(beside.abs_diff(40) <= 2, "at {beside}");
 }
 
-const DROPDOWNS: std::ops::Range<usize> = 4..10;
+/// The toolbar's menus come after the four in the menu bar.
+const DROPDOWNS: std::ops::Range<usize> = 4..13;
+const TABLE_MENU: usize = 12;
 
 impl Window {
     /// Click a command in the toolbar, opening the dropdown it is in if needed.
@@ -563,7 +565,8 @@ impl Window {
 fn toolbar_formats_at_any_width() {
     use Format::*;
     let mut seen = vec![];
-    for width in [1000.0, 660.0, 560.0, 480.0, 400.0, 360.0] {
+    // The window can be made no narrower than 640.
+    for width in [1000.0, 720.0, 640.0, 560.0, 480.0] {
         let mut w = Window::new();
         w.shell.resize(width, 700.0);
         w.type_text("word");
@@ -592,11 +595,11 @@ fn toolbar_formats_at_any_width() {
         seen.push(shown);
         // Nothing runs off the window: the last button is inside it.
         let far = w.find(Target::Tool(Command::Format(Column)));
-        let last = far.or_else(|| w.find(Target::Menu(9))).expect("table buttons");
+        let last = far.or_else(|| w.find(Target::Menu(TABLE_MENU))).expect("table buttons");
         assert!(last.0 + 30.0 < width, "{last:?} at {width}");
     }
-    // Two arrows with room for everything; five dropdowns with little.
-    assert_eq!((seen[0], *seen.last().unwrap()), (2, 5), "{seen:?}");
+    // Three arrows and three menus with room for everything.
+    assert_eq!((seen[0], *seen.last().unwrap()), (6, 8), "{seen:?}");
     assert!(seen.is_sorted(), "{seen:?}");
 }
 
@@ -617,10 +620,10 @@ fn toolbar_is_shown_until_hidden() {
 #[test]
 fn a_dropdown_whose_button_goes_away_closes() {
     let mut w = Window::new();
-    w.shell.resize(400.0, 700.0);
+    w.shell.resize(480.0, 700.0);
     w.shell.editor().format(Format::Table);
     w.shell.draw(&mut w.painter);
-    w.click(Target::Menu(9));
+    w.click(Target::Menu(TABLE_MENU));
     assert!(!w.shell.menu_commands().is_empty());
     w.shell.editor().undo();
     w.shell.draw(&mut w.painter);
@@ -634,7 +637,7 @@ fn every_menu_fits_the_smallest_window() {
     let mut w = Window::new();
     w.shell.resize(640.0, 420.0);
     w.shell.editor().format(Format::Table);
-    for menu in 0..10 {
+    for menu in 0..DROPDOWNS.end {
         w.shell.draw(&mut w.painter);
         if w.find(Target::Menu(menu)).is_none() {
             continue;
@@ -686,4 +689,34 @@ fn resizing_and_dark_mode_keep_the_place() {
             w.shell.run(Command::OtherPane);
         }
     }
+}
+
+#[test]
+fn a_picture_is_resized_by_its_corner_and_wrapped_by_its_buttons() {
+    let folder = Folder::new("corner", &[("note.md", "![p](p.png)\n\nwords")]);
+    let pixels = image::RgbaImage::from_pixel(300, 200, image::Rgba([9, 9, 9, 255]));
+    pixels.save(folder.0.join("p.png")).unwrap();
+    let mut w = Window::new();
+    w.shell.open(&folder.0.join("note.md")).unwrap();
+    w.shell.draw(&mut w.painter);
+    let page = w.shell.page();
+    let rect = w.shell.editor().picture_rect(0).expect("drawn");
+    let (left, top) = (page.x + rect.x, page.y + rect.y);
+    assert_eq!(w.shell.mouse_moved(left + 50.0, top + 50.0), Outcome::Done);
+    w.shell.draw(&mut w.painter);
+
+    let (x, y) = w.find(Target::Resize).expect("a corner");
+    w.shell.mouse_moved(x + 3.0, y + 3.0);
+    w.shell.mouse_down(false);
+    w.shell.mouse_moved(x - 97.0, y + 3.0);
+    w.shell.draw(&mut w.painter);
+    w.shell.mouse_up();
+    assert_eq!(w.text(), "<img src=\"p.png\" alt=\"p\" width=200>\n\nwords");
+
+    // The source now shows before the picture, which has moved along.
+    w.shell.draw(&mut w.painter);
+    let rect = w.shell.editor().picture_rect(0).expect("drawn");
+    w.shell.mouse_moved(page.x + rect.x + 20.0, page.y + rect.y + 60.0);
+    w.click(Target::Wrap(Some(markdown_core::parse::Side::Left)));
+    assert_eq!(w.text(), "<img src=\"p.png\" alt=\"p\" width=200 float=left>\n\nwords");
 }

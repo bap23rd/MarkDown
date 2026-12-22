@@ -257,6 +257,17 @@ impl Painter {
         let indent = left + layout.indent;
 
         self.backdrop(row, layout, left, top, column, s, theme);
+        let (depth, open) = editor.folding(i);
+        // A line beside what is inside each dropdown.
+        for level in 0..depth.min(3) {
+            let x = left - (10.0 + 6.0 * f32::from(level)) * s;
+            let bar = Rect { x: x.round(), y: top, w: (2.0 * s).round(), h: layout.height };
+            self.fill(bar, theme.border);
+        }
+        if let Some(open) = open {
+            let y = top + layout.boxes.first().map_or(0.0, |b| b.y) + line / 2.0;
+            self.triangle(indent + 7.0 * s, y, 4.5 * s, open, theme.muted);
+        }
         let mut wanted = vec![];
         for text_box in &layout.boxes {
             let (x, y) = (left + text_box.x, top + text_box.y);
@@ -451,6 +462,22 @@ impl Painter {
     fn picture(&mut self, rect: Rect, pixels: Arc<Pixmap>) {
         let place = area(Rect { x: rect.x.round(), y: rect.y.round(), ..rect });
         self.mark(Drawn::Picture(place, pixels), place.y0, place.y1);
+    }
+
+    /// Pointing right when closed, down when open.
+    fn triangle(&mut self, x: f32, y: f32, r: f32, open: bool, color: Color) {
+        let points = if open {
+            [(x - r, y - r / 2.0), (x + r, y - r / 2.0), (x, y + r * 0.8)]
+        } else {
+            [(x - r / 2.0, y - r), (x + r * 0.8, y), (x - r / 2.0, y + r)]
+        };
+        let mut path = BezPath::new();
+        path.move_to((f64::from(points[0].0), f64::from(points[0].1)));
+        for (x, y) in &points[1..] {
+            path.line_to((f64::from(*x), f64::from(*y)));
+        }
+        path.close_path();
+        self.path(path, color);
     }
 
     fn checkbox(&mut self, rect: Rect, done: bool, s: f32, theme: Theme) {
