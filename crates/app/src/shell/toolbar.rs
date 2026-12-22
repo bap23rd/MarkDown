@@ -5,8 +5,8 @@
 //! first. A group with more commands than buttons has an arrow for that menu
 //! even when there is room.
 
-use super::{Command, Format, Item, MENUS, Rect, Shell, TEXT, Target, icons};
-use crate::editor::{COLOURS, HIGHLIGHTS, LETTER_SPACINGS, LINE_SPACINGS};
+use super::{Custom, Command, Format, Item, MENUS, Rect, Shell, TEXT, Target, icons};
+use crate::editor::{OTHER, COLOURS, HIGHLIGHTS, LETTER_SPACINGS, LINE_SPACINGS};
 use crate::paint::Painter;
 use crate::theme::Color;
 
@@ -43,7 +43,13 @@ const SPACING: usize = 3;
 /// A menu of the values a style can take, headed by the way to remove it.
 macro_rules! values {
     ($format:ident, $list:ident, $($i:literal)*) => {
-        &[Some(format(Format::$format(None))), None, $(Some(format(Format::$format(Some($list[$i].0))))),*]
+        &[
+            Some(format(Format::$format(None))),
+            None,
+            $(Some(format(Format::$format(Some($list[$i].0))))),*,
+            None,
+            Some(Command::Custom(Custom::$format)),
+        ]
     };
 }
 
@@ -96,12 +102,14 @@ const GROUPS: [Group; 9] = [
             Some(format(Format::LetterSpacing(Some(LETTER_SPACINGS[1].0)))),
             Some(format(Format::LetterSpacing(Some(LETTER_SPACINGS[2].0)))),
             Some(format(Format::LetterSpacing(Some(LETTER_SPACINGS[3].0)))),
+            Some(Command::Custom(Custom::Letters)),
             None,
             Some(format(Format::LineSpacing(None))),
             Some(format(Format::LineSpacing(Some(LINE_SPACINGS[0].0)))),
             Some(format(Format::LineSpacing(Some(LINE_SPACINGS[1].0)))),
             Some(format(Format::LineSpacing(Some(LINE_SPACINGS[2].0)))),
             Some(format(Format::LineSpacing(Some(LINE_SPACINGS[3].0)))),
+            Some(Command::Custom(Custom::Lines)),
         ],
     },
     Group {
@@ -341,6 +349,13 @@ impl Shell {
                     !on.iter().any(|f| matches!(f, Format::LineSpacing(_)))
                 }
                 Command::Format(format) => on.contains(format),
+                // On for a value the list does not have.
+                Command::Custom(custom) => on.contains(&match custom {
+                    Custom::Colour => Format::Colour(Some(OTHER)),
+                    Custom::Highlight => Format::Highlight(Some(OTHER)),
+                    Custom::Letters => Format::LetterSpacing(Some(OTHER)),
+                    Custom::Lines => Format::LineSpacing(Some(OTHER)),
+                }),
                 _ => false,
             };
             Item::Entry { label, keys, command: *command, checked }

@@ -255,6 +255,7 @@ impl Painter {
         };
         let marker = row.marker.clone();
         let indent = left + layout.indent;
+        let language = layout.language.clone();
 
         self.backdrop(row, layout, left, top, column, s, theme);
         let (depth, open) = editor.folding(i);
@@ -323,6 +324,22 @@ impl Painter {
             }
         }
 
+        if let Some((area, language)) = language {
+            let area = Rect { x: left + area.x, y: top + area.y, ..area };
+            let thick = s.round().max(1.0);
+            self.rounded(area, 4.0 * s, theme.border);
+            let inner = Rect {
+                x: area.x + thick,
+                y: area.y + thick,
+                w: area.w - 2.0 * thick,
+                h: area.h - 2.0 * thick,
+            };
+            self.rounded(inner, 3.0 * s, theme.background);
+            let name = if language.is_empty() { "plain text" } else { &language };
+            let name = editor.engine.label(name, 12.0, theme.muted);
+            let y = area.y + (area.h - name.height()) / 2.0;
+            self.clip(inner, |painter| painter.text(&name, area.x + 8.0 * s, y, theme.muted));
+        }
         if editor.engine.source_mode {
             return;
         }
@@ -368,7 +385,8 @@ impl Painter {
         let inner = left + column - x;
         match &row.kind {
             RowKind::Code { .. } => {
-                let y = top + layout.boxes.first().map_or(0.0, |b| b.y) - 11.0 * s;
+                let header = if layout.language.is_some() { (24.0 * s).round() } else { 0.0 };
+                let y = top + layout.boxes.first().map_or(0.0, |b| b.y) - 11.0 * s - header;
                 let bottom = top + layout.height;
                 let rect = Rect { x, y, w: inner, h: bottom - y };
                 self.rounded(rect, 6.0 * s, theme.panel);

@@ -70,7 +70,7 @@ fn backspace() {
     check("one\n\n|two", back, "one|two");
     check("- |one", back, "|one");
     check("> |one", back, "|one");
-    check("a **b|**", back, "a **|**");
+    check("a **b|**", back, "a |");
     check("é|", back, "|");
 }
 
@@ -91,7 +91,7 @@ fn a_table_cell_cannot_be_backspaced_out_of() {
 
 #[test]
 fn arrows_visit_every_character() {
-    check("a |**b** c", |e| e.go(Move::Right, false), "a *|*b** c");
+    check("a |**b** c", |e| e.go(Move::Right, false), "a **b|** c");
     check("one|\n\ntwo", |e| e.go(Move::Right, false), "one\n\n|two");
     check("one\n\n|two", |e| e.go(Move::Left, false), "one|\n\ntwo");
     check("on|e\n\ntwo", |e| e.go(Move::Down, false), "one\n\ntw|o");
@@ -311,5 +311,111 @@ mod dropdowns {
         let end = e.text().len();
         e.select(end, end);
         assert_eq!(shown(&mut e), ["Name", "body"]);
+    }
+}
+
+/// The page hides the characters that style it, so editing must keep them
+/// paired without showing them.
+mod hidden_syntax {
+    use std::sync::Arc;
+
+    use markdown::editor::{Editor, Format, Move};
+    use markdown::images::Images;
+    use markdown::layout::Engine;
+
+    fn editor(marked: &str) -> Editor {
+        let at = marked.find('|').unwrap();
+        let text = marked.replace('|', "");
+        let mut e = Editor::new(text, Engine::new(1.0), Images::new(Arc::new(|| {})));
+        e.resize(900.0, 600.0);
+        e.select(at, at);
+        e
+    }
+
+    fn marked(e: &Editor) -> String {
+        let mut text = e.text().to_owned();
+        text.insert(e.head(), '|');
+        text
+    }
+
+    fn drawn(e: &mut Editor) -> String {
+        e.visible()
+            .filter_map(|i| e.drawn(i))
+            .flat_map(|(_, layout, _)| layout.boxes.iter().map(|b| b.shown.text.clone()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[track_caller]
+    fn check(before: &str, act: impl FnOnce(&mut Editor), after: &str) {
+        let mut e = editor(before);
+        act(&mut e);
+        assert_eq!(marked(&e), after);
+    }
+
+    #[test]
+    fn nothing_is_revealed_where_the_cursor_is() {
+        for text in ["## Ti|tle", "a **bo|ld** b", "[li|nk](http://x.y)", "```rs\nco|de\n```"] {
+            let mut e = editor(text);
+            let shown = drawn(&mut e);
+            assert!(!shown.contains(['#', '*', '[', '`']), "{text:?} shows {shown:?}");
+        }
+    }
+
+    #[test]
+    fn deleting_takes_words_and_keeps_pairs_whole() {
+        let back = |e: &mut Editor| e.delete(Move::Left);
+        check("a **bold|** b", back, "a **bol|** b");
+        check("## |Title", back, "|Title");
+        check("[a|](u) b", back, " |b");
+        check("one **two**|", |e| e.delete(Move::WordLeft), "one |");
+        // A selection reaching into a style leaves it closed.
+        let mut e = editor("|one **two three** four");
+        e.select(0, 10);
+        e.delete(Move::Left);
+        assert_eq!(e.text(), "**three** four");
+    }
+
+    #[test]
+    fn a_new_line_closes_and_reopens_styles() {
+        check("**one |two**", Editor::enter, "**one **\n\n**|two**");
+        check("**one|**", Editor::enter, "**one**\n\n|");
+        check("## |Title", Editor::enter, "\n\n## |Title");
+        check("## Title|", Editor::enter, "## Title\n\n|");
+    }
+
+    #[test]
+    fn typing_after_switching_a_style_on() {
+        let mut e = editor("a |");
+        e.format(Format::Bold);
+        assert_eq!(e.text(), "a ");
+        assert!(e.formats().contains(&Format::Bold));
+        e.insert("b");
+        assert_eq!(marked(&e), "a **b|**");
+        // A space stays outside until another word follows.
+        e.insert(" ");
+        assert_eq!(marked(&e), "a **b** |");
+        e.insert("c");
+        assert_eq!(marked(&e), "a **b c|**");
+    }
+
+    #[test]
+    fn code_blocks() {
+        check("```|", Editor::enter, "```\n|\n```");
+        let mut e = editor("```js\nx|\n```");
+        let i = 0;
+        e.set_language(i, "rust");
+        assert_eq!(marked(&e), "```rust\nx|\n```");
+        assert_eq!(e.language(i), "rust");
+    }
+
+    #[test]
+    fn copying_as_seen_and_as_written() {
+        let mut e = editor("|# A **bold** [word](u)");
+        e.select(2, e.text().len());
+        assert_eq!(e.shown_selection(), "A bold word");
+        e.select(6, 10);
+        assert_eq!(e.shown_selection(), "bold");
+        assert_eq!(&e.text()[e.source_selection()], "**bold**");
     }
 }

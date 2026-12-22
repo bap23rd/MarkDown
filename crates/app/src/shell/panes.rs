@@ -85,7 +85,6 @@ impl Shell {
             if !tab.editor.engine.source_mode {
                 editor.toggle_source();
             }
-            editor.passive = true;
             editor.highlights = tab.editor.highlights.clone();
             tab.other = Some(Other { editor, seen: None, scrolls: (0.0, 0.0) });
         } else if now == View::Split {
@@ -108,8 +107,6 @@ impl Shell {
         std::mem::swap(&mut tab.editor, &mut other.editor);
         // The document itself, with its history, goes with the cursor.
         std::mem::swap(&mut tab.editor.doc, &mut other.editor.doc);
-        tab.editor.passive = false;
-        other.editor.passive = true;
         other.editor.dragging = false;
         tab.editor.settle();
         // Changing panes must not scroll either of them.

@@ -213,3 +213,29 @@ fn size_and_side_are_written_into_the_text() {
 
     std::fs::remove_dir_all(folder).unwrap();
 }
+
+#[test]
+fn a_selected_picture_is_what_gets_copied() {
+    use std::sync::Arc;
+
+    use markdown::editor::{Editor, Move};
+    use markdown::images::Images;
+    use markdown::layout::Engine;
+
+    let text = "a ![x](p.png) b";
+    let mut e = Editor::new(text.into(), Engine::new(1.0), Images::new(Arc::new(|| {})));
+    e.resize(900.0, 600.0);
+    assert!(e.selected_picture().is_none());
+    e.select(2, 13);
+    assert_eq!(e.selected_picture().unwrap().1.src, "p.png");
+    // With words as well, it is the words that are copied.
+    e.select(0, 13);
+    assert!(e.selected_picture().is_none());
+    // Typing does not replace the picture; Delete removes it.
+    e.select(2, 13);
+    e.insert("!");
+    assert_eq!(e.text(), "a ![x](p.png)! b");
+    e.select(2, 13);
+    e.delete(Move::Left);
+    assert_eq!(e.text(), "a ! b");
+}

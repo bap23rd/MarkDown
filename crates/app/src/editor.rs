@@ -3,6 +3,8 @@
 
 mod fold;
 mod format;
+mod hit;
+mod live;
 mod picture;
 mod style;
 
@@ -19,7 +21,7 @@ use crate::images::Images;
 use crate::layout::{Engine, Float, Rect, RowLayout, TextBox};
 
 pub use format::Format;
-pub use style::{COLOURS, HIGHLIGHTS, LETTER_SPACINGS, LINE_SPACINGS};
+pub use style::{COLOURS, HIGHLIGHTS, LETTER_SPACINGS, LINE_SPACINGS, OTHER};
 
 /// Text column width, before scaling.
 const COLUMN: f32 = 728.0;
@@ -84,8 +86,9 @@ pub struct Editor {
     column: Option<f32>,
     /// While the mouse is down, text must not shift under it.
     pub dragging: bool,
-    /// Shown beside the editor being worked in, so no syntax is revealed.
-    pub passive: bool,
+    /// Styles switched on with nothing to put them round yet.
+    pending: Vec<&'static str>,
+    outside: Option<live::Outside>,
     /// Search matches to show, in order.
     pub highlights: Vec<Range<usize>>,
     pub scroll: f32,
@@ -109,7 +112,8 @@ impl Editor {
             head: 0,
             column: None,
             dragging: false,
-            passive: false,
+            pending: vec![],
+            outside: None,
             highlights: vec![],
             scroll: 0.0,
             width: 800.0,
@@ -147,7 +151,12 @@ impl Editor {
         self.anchor = anchor.min(self.text().len());
         self.head = head.min(self.text().len());
         self.column = None;
+        self.pending.clear();
         self.unfold_at(self.head);
+        if self.anchor == self.head {
+            self.head = self.within(self.row_of(self.head), self.head);
+            self.anchor = self.head;
+        }
     }
 
     pub fn resize(&mut self, width: f32, height: f32) {
@@ -282,18 +291,6 @@ impl Editor {
         self.tops_stale = false;
     }
 
-    /// The selection as it affects row `i`, if it reveals syntax there.
-    fn revealing(&self, i: usize) -> Option<Range<usize>> {
-        let range = &self.tree.rows[i].range;
-        let inside = |p: usize| range.start <= p && p <= range.end;
-        // Only where the cursor is: revealing every selected row would make
-        // the text jump about.
-        (inside(self.head) && !self.passive).then(|| {
-            let selection = self.selection();
-            selection.start.max(range.start)..selection.end.min(range.end)
-        })
-    }
-
     /// Lay out row `i` if needed. Returns how much its height changed.
     fn ensure(&mut self, i: usize) -> f32 {
         if self.slots[i].hidden {
@@ -307,24 +304,15 @@ impl Editor {
             },
             None => vec![],
         };
-        let base = self.tree.rows[i].range.start;
-        let reveal = if self.dragging {
-            self.slots[i].layout.as_ref().and_then(|l| l.revealed.clone())
-        } else {
-            self.revealing(i).map(|r| r.start - base..r.end - base)
-        };
         if let Some(layout) = &self.slots[i].layout
-            && layout.revealed == reveal
             && layout.floats_in == floats
         {
             return 0.0;
         }
-        let cursor = reveal.map(|r| r.start + base..r.end + base);
         let width = self.column_width();
         let layout = self.engine.row(
             self.doc.text(),
             &self.tree.rows[i],
-            cursor,
             width,
             floats,
             &mut self.images,
@@ -449,19 +437,46 @@ impl Editor {
                     .rfind(|p| matches!(p.kind, parse::PieceKind::Text(_)));
                 title.map_or(self.first_position(i), |p| p.range.end)
             }
-            _ => row.range.end,
+            _ if self.engine.source_mode => row.range.end,
+            // Before closing fences and the like.
+            _ => {
+                let pieces = row.content.first().map_or(&[][..], |c| &c.pieces);
+                let mut at = row.range.end;
+                for piece in pieces.iter().rev() {
+                    let block = matches!(
+                        piece.kind,
+                        parse::PieceKind::Syntax(None) | parse::PieceKind::Prefix
+                    );
+                    let written = &self.text()[piece.range.clone()];
+                    let spaces = written.chars().all(|c| c == ' ' || c == '\t');
+                    if !block || spaces || piece.range.end != at {
+                        break;
+                    }
+                    at = piece.range.start;
+                }
+                at.max(self.first_position(i))
+            }
         }
     }
 
     /// First place to type in a row, after its list or quote prefix.
     fn first_position(&self, i: usize) -> usize {
         let row = &self.tree.rows[i];
+        let live = !self.engine.source_mode;
+        let block = |kind: &parse::PieceKind| {
+            *kind == parse::PieceKind::Prefix || live && *kind == parse::PieceKind::Syntax(None)
+        };
         let mut at = row.range.start;
         for piece in row.content.first().map_or(&[][..], |c| &c.pieces) {
-            if piece.kind != parse::PieceKind::Prefix || piece.range.start != at {
+            if !block(&piece.kind) || piece.range.start != at {
                 break;
             }
             at = piece.range.end;
+        }
+        // An empty block of code: the line between its fences.
+        if live && at == row.range.end && matches!(row.kind, RowKind::Code { .. }) {
+            let written = &self.text()[row.range.clone()];
+            at = written.find('\n').map_or(at, |n| row.range.start + n + 1);
         }
         if matches!(row.kind, RowKind::Table { .. }) {
             at = row.content.first().map_or(at, |c| c.range.start);
@@ -535,13 +550,8 @@ impl Editor {
         let nearest = layout.boxes.iter().min_by(|a, b| distance(a).total_cmp(&distance(b)));
         let Some(text_box) = nearest else { return start };
         let cursor = Cursor::from_point(&text_box.layout, x - text_box.x, y - text_box.y);
-        start + text_box.shown.to_source(cursor.index()) - layout.base
-    }
-
-    /// The picture under a point in document pixels, as the position after it.
-    fn picture_at(&mut self, x: f32, y: f32) -> Option<usize> {
-        let (at, _) = self.picture_under(x, y)?;
-        self.picture(at).map(|(_, end)| end)
+        let position = start + text_box.shown.to_source(cursor.index()) - layout.base;
+        self.within(i, position)
     }
 
     // ---- Outline -----------------------------------------------------------
@@ -654,9 +664,14 @@ impl Editor {
             if self.toggle_task_at(x, y) {
                 return;
             }
-            if let Some(position) = self.picture_at(x, y) {
-                return self.select(position, position);
+            if self.select_picture_at(x, y) {
+                return;
             }
+        } else if let Some((at, _)) = self.picture_under(x, y)
+            && self.selected_picture().is_some_and(|(chosen, _)| chosen == at)
+        {
+            // The mouse moving a little on a picture leaves it selected.
+            return;
         }
         let head = self.position_at(x, y);
         self.select(if extend { self.anchor } else { head }, head);
@@ -687,14 +702,8 @@ impl Editor {
     }
 
     fn toggle_task_at(&mut self, x: f32, y: f32) -> bool {
-        let i = self.row_at_y(y);
+        let Some(i) = self.task_at(x, y) else { return false };
         let Some(Marker::Task(done, range)) = &self.tree.rows[i].marker else { return false };
-        let indent = self.engine.indent(&self.tree.rows[i].containers);
-        let x = x - self.column_left();
-        let size = 26.0 * self.engine.scale;
-        if x < indent - size || x >= indent || y > self.tops[i] + self.engine.line_height() {
-            return false;
-        }
         let edit = Edit::new(range.start + 1..range.start + 2, if *done { " " } else { "x" });
         self.doc.seal();
         self.doc.apply(Author::LOCAL, edit);
@@ -766,6 +775,7 @@ impl Editor {
             }
             // Skip steps that only cross hidden syntax.
             let position = start + text_box.shown.to_source(next.index()) - slot.base;
+            let position = self.within(i, position);
             if position != head {
                 return position;
             }
@@ -896,10 +906,6 @@ impl Editor {
         self.doc.seal();
     }
 
-    pub fn insert(&mut self, text: &str) {
-        self.replace(self.selection(), text);
-    }
-
     /// Paste, as its own undo step.
     pub fn paste(&mut self, text: &str) {
         self.doc.seal();
@@ -914,53 +920,29 @@ impl Editor {
         self.doc.seal();
     }
 
-    pub fn delete(&mut self, to: Move) {
-        if !self.selection().is_empty() {
-            self.doc.seal();
-            return self.replace(self.selection(), "");
-        }
-        let head = self.head;
-        let i = self.row_of(head);
-        let row = &self.tree.rows[i];
-        if matches!(to, Move::Left | Move::WordLeft) && !self.engine.source_mode {
-            let first = self.first_position(i);
-            if let RowKind::Summary { .. } = row.kind {
-                if head == first {
-                    return self.delete_block(i);
-                }
-            } else if head == first && first > row.range.start && row.content.len() == 1 {
-                // At the start of a list item or quote: remove its prefix.
-                return self.replace(row.range.start..first, "");
-            }
-        }
-        let target = self.target(to);
-        // A table's structure is not editable by backspacing out of a cell.
-        let cell = |p: usize| {
-            let row = &self.tree.rows[self.row_of(p)];
-            let table = matches!(row.kind, RowKind::Table { .. });
-            table.then(|| {
-                row.content.iter().position(|c| c.range.start <= p && p <= c.range.end)
-                    .map(|c| (row.range.start, c))
-            })
-        };
-        if cell(head) != cell(target) {
-            return;
-        }
-        if self.crosses_block(head, target) {
-            return self.delete_at_edge(i, target);
-        }
-        self.replace(head.min(target)..head.max(target), "");
-    }
-
     /// Enter: a new paragraph, list item, quote line or line of code.
     pub fn enter(&mut self) {
         self.doc.seal();
         if self.engine.source_mode {
             return self.insert("\n");
         }
+        self.step_off_picture();
         if !self.selection().is_empty() {
-            self.replace(self.selection(), "");
+            let selection = self.selection();
+            self.erase(selection, "");
         }
+        let i = self.row_of(self.head);
+        let row = &self.tree.rows[i];
+        // At the start of a heading, the new line goes above it.
+        if matches!(row.kind, RowKind::Heading(_))
+            && self.head == self.first_position(i)
+            && self.head < self.last_position(i)
+        {
+            let (at, head) = (row.range.start, self.head + 2);
+            return self.edit(vec![Edit::new(at..at, "\n\n")], head, head);
+        }
+        let (close, open) = self.split_styles();
+        let split = |insert: String| format!("{close}{insert}{open}");
         let head = self.head;
         let row = &self.tree.rows[self.row_of(head)];
         let text = self.doc.text();
@@ -990,6 +972,15 @@ impl Editor {
                 let line = &text[line_start..head];
                 let indent = line.len() - line.trim_start_matches([' ', '\t', '>']).len();
                 let insert = format!("\n{}", &line[..indent]);
+                // Only the opening fence so far: give it a body and an end.
+                let written = &text[row.range.clone()];
+                let fence: String =
+                    written.trim_start().chars().take_while(|c| *c == '`' || *c == '~').collect();
+                if !self.engine.source_mode && fence.len() >= 3 && !written.contains('\n') {
+                    let at = row.range.end;
+                    let body = vec![Edit::new(at..at, format!("\n\n{fence}"))];
+                    return self.edit(body, at + 1, at + 1);
+                }
                 self.insert(&insert);
             }
             RowKind::Raw => self.insert("\n"),
@@ -1007,15 +998,20 @@ impl Editor {
                     Marker::Task(true, _) => prefix.replace("[x]", "[ ]").replace("[X]", "[ ]"),
                     _ => prefix.to_owned(),
                 };
-                self.insert(&format!("\n{next}"));
+                let insert = split(format!("\n{next}"));
+                self.replace(head..head, &insert);
             }
             _ if row.containers.contains(&Container::Quote) => {
                 if row.range.end == self.first_position(self.row_of(head)) {
                     return self.replace(row.range.clone(), "");
                 }
-                self.insert(&format!("\n{}\n{quotes}", quotes.trim_end()));
+                let insert = split(format!("\n{}\n{quotes}", quotes.trim_end()));
+                self.replace(head..head, &insert);
             }
-            _ => self.insert("\n\n"),
+            _ => {
+                let insert = split("\n\n".into());
+                self.replace(head..head, &insert);
+            }
         }
     }
 

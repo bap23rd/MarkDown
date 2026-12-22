@@ -146,3 +146,35 @@ fn only(tag: &str, names: &[&str]) -> bool {
     let rest = names.iter().fold(tag.to_owned(), |tag, name| tags::set_attribute(&tag, name, None));
     rest.trim_end_matches(['>', '/']).trim() == "<img"
 }
+
+impl Editor {
+    /// The picture that is all there is in the selection: where it starts, and
+    /// what it is.
+    pub fn selected_picture(&self) -> Option<(usize, Image)> {
+        let selection = self.selection();
+        if selection.is_empty() || self.engine.source_mode {
+            return None;
+        }
+        let row = &self.tree.rows[self.row_of(selection.start)];
+        row.content.iter().find_map(|content| {
+            content.pieces.iter().find_map(|piece| {
+                let PieceKind::Image(element, image) = &piece.kind else { return None };
+                let element = &content.elements[*element];
+                let blank = |from: usize, to: usize| {
+                    from <= to && self.text()[from..to].trim().is_empty()
+                };
+                let alone = blank(selection.start, element.start)
+                    && blank(element.end, selection.end);
+                alone.then(|| (piece.range.start, image.clone()))
+            })
+        })
+    }
+
+    /// Select the picture under a point, if there is one.
+    pub fn select_picture_at(&mut self, x: f32, y: f32) -> bool {
+        let Some((at, _)) = self.picture_under(x, y) else { return false };
+        let Some((_, end)) = self.picture(at) else { return false };
+        self.select(at, end);
+        true
+    }
+}

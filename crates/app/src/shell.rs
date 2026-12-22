@@ -6,6 +6,7 @@
 mod icons;
 mod panes;
 mod pictures;
+mod popups;
 mod toolbar;
 
 use std::path::{Path, PathBuf};
@@ -32,6 +33,10 @@ use crate::settings::Settings;
 use crate::theme::{self, Color, Theme};
 
 pub use panes::View;
+pub use popups::Custom;
+
+/// The right-click menu, numbered after all the others.
+const CONTEXT: usize = usize::MAX;
 
 const MENU_HEIGHT: f32 = 30.0;
 const TABS_HEIGHT: f32 = 34.0;
@@ -64,7 +69,13 @@ pub enum Command {
     Redo,
     Cut,
     Copy,
+    /// Copy as it is written, styling characters and all.
+    CopySource,
     Paste,
+    /// Change where the link at the cursor goes.
+    EditLink,
+    /// Type a value the menus do not list.
+    Custom(Custom),
     SelectAll,
     Format(Format),
     /// Choose a picture to add.
@@ -108,6 +119,7 @@ pub enum Target {
     NewTab,
     FindField,
     ReplaceField,
+    PopupField,
     PreviousMatch,
     NextMatch,
     MatchCase,
@@ -133,6 +145,7 @@ enum Focus {
     Page,
     Find,
     Replace,
+    Popup,
 }
 
 enum Item {
@@ -199,6 +212,14 @@ pub struct Shell {
     /// Where the picture with controls on it starts.
     picture: Option<usize>,
     resize: Option<pictures::Resize>,
+    popup: Option<popups::Popup>,
+    /// Where the right-click menu was asked for.
+    context: (f32, f32),
+    /// Where the link under the mouse goes.
+    link_tip: Option<String>,
+    /// What was last copied as seen, and as written, so that pasting it here
+    /// keeps its styling.
+    copied: Option<(String, String)>,
 }
 
 impl Shell {
@@ -225,6 +246,10 @@ impl Shell {
             scroll_grab: None,
             picture: None,
             resize: None,
+            popup: None,
+            context: (0.0, 0.0),
+            link_tip: None,
+            copied: None,
         };
         shell.add_tab(String::new(), File::default());
         shell
@@ -341,7 +366,7 @@ impl Shell {
     pub fn plain_copy(&mut self, flavor: Flavor) -> String {
         let editor = self.editor();
         let text = editor.text();
-        let mut range = editor.selection();
+        let mut range = editor.source_selection();
         if range.is_empty() {
             range = 0..text.len();
         }
@@ -384,6 +409,10 @@ impl Shell {
         self.active = i.min(self.tabs.len() - 1);
         self.editor().dragging = false;
         (self.picture, self.resize) = (None, None);
+        (self.popup, self.link_tip) = (None, None);
+        if self.focus == Focus::Popup {
+            self.focus = Focus::Page;
+        }
         if let Some(find) = &mut self.find {
             find.from = 0;
             find.message = None;
@@ -460,7 +489,13 @@ impl Shell {
             Command::Format(format) => {
                 self.focus = Focus::Page;
                 self.editor().format(format);
+                // The address does not show on the page, so ask for it.
+                if format == Format::Link && !self.editor().engine.source_mode {
+                    self.edit_link();
+                }
             }
+            Command::EditLink => self.edit_link(),
+            Command::Custom(custom) => self.custom(custom),
             Command::Find => self.open_find(Focus::Find),
             Command::Replace => self.open_find(Focus::Replace),
             Command::Source => {
@@ -505,6 +540,7 @@ impl Shell {
             | Command::CloseTab(_)
             | Command::Cut
             | Command::Copy
+            | Command::CopySource
             | Command::Paste
             | Command::Picture
             | Command::Export(_)
@@ -596,6 +632,7 @@ impl Shell {
                 Item::Line,
                 entry("Cut", "Ctrl+X", Command::Cut),
                 entry("Copy", "Ctrl+C", Command::Copy),
+                entry("Copy Source", "", Command::CopySource),
                 entry("Paste", "Ctrl+V", Command::Paste),
                 entry("Copy as Clean Markdown", "", Command::CopyPlain(Flavor::Clean)),
                 entry("Copy as Compatible Markdown", "", Command::CopyPlain(Flavor::Compatible)),
@@ -635,6 +672,21 @@ impl Shell {
                 if on.contains(&Format::Row) {
                     items.push(entry("Add Row Below", "", Command::Format(Format::Row)));
                     items.push(entry("Add Column Right", "", Command::Format(Format::Column)));
+                }
+                items
+            }
+            CONTEXT => {
+                let mut items = vec![
+                    entry("Cut", "Ctrl+X", Command::Cut),
+                    entry("Copy", "Ctrl+C", Command::Copy),
+                    entry("Copy as Plain Markdown", "", Command::CopyPlain(Flavor::Clean)),
+                    entry("Copy Source", "", Command::CopySource),
+                    Item::Line,
+                    entry("Paste", "Ctrl+V", Command::Paste),
+                ];
+                if self.tabs[self.active].editor.link_address().is_some() {
+                    items.push(Item::Line);
+                    items.push(entry("Edit Link…", "", Command::EditLink));
                 }
                 items
             }
@@ -682,6 +734,7 @@ impl Shell {
             Command::Format(Format::Highlight(v)) => return named(v, &HIGHLIGHTS, "No Highlight"),
             Command::Format(Format::LetterSpacing(v)) => return named(v, &LETTER_SPACINGS, "Normal"),
             Command::Format(Format::LineSpacing(v)) => return named(v, &LINE_SPACINGS, "Normal"),
+            Command::Custom(_) => return plain("Custom…"),
             // Only in the menu while they can be used.
             Command::Format(Format::Row) => return Some(("Add Row Below".into(), "")),
             Command::Format(Format::Column) => return Some(("Add Column Right".into(), "")),
@@ -700,9 +753,12 @@ impl Shell {
     // ---- Find and replace --------------------------------------------------
 
     fn field(&mut self) -> Option<&mut Field> {
+        if self.focus == Focus::Popup {
+            return self.popup.as_mut().map(|p| &mut p.field);
+        }
         let find = self.find.as_mut()?;
         match self.focus {
-            Focus::Page => None,
+            Focus::Page | Focus::Popup => None,
             Focus::Find => Some(&mut find.query),
             Focus::Replace => Some(&mut find.replacement),
         }
@@ -823,11 +879,24 @@ impl Shell {
         let (ctrl, shift) = (modifiers.control_key(), modifiers.shift_key());
         let alt = modifiers.alt_key();
         // Typing moves things from under the mouse.
-        self.picture = None;
+        (self.picture, self.link_tip) = (None, None);
         if self.menu.is_some()
             && let Some(outcome) = self.menu_key(key)
         {
             return outcome;
+        }
+        if self.popup.is_some() {
+            match key {
+                Key::Named(NamedKey::Enter) => {
+                    self.close_popup(true);
+                    return Outcome::Done;
+                }
+                Key::Named(NamedKey::Escape) => {
+                    self.close_popup(false);
+                    return Outcome::Done;
+                }
+                _ => {}
+            }
         }
         match key {
             // AltGr arrives as Ctrl+Alt and types characters.
@@ -978,17 +1047,53 @@ impl Shell {
     }
 
     pub fn paste(&mut self, text: &str) {
+        let written = text.replace("\r\n", "\n");
+        // What was copied from here comes back with its styling.
+        let own = self.copied.as_ref().filter(|(seen, _)| *seen == written);
         match self.focus {
-            Focus::Page => self.editor().paste(text),
+            Focus::Page => {
+                let text = own.map_or(written.clone(), |(_, source)| source.clone());
+                self.editor().paste(&text);
+            }
             _ => self.insert(text.lines().next().unwrap_or("")),
         }
     }
 
+    /// The selection as the page shows it.
     pub fn copied(&mut self) -> String {
-        match self.field() {
-            Some(field) => field.selected().to_owned(),
-            None => self.editor().selected_text().to_owned(),
+        if let Some(field) = self.field() {
+            return field.selected().to_owned();
         }
+        let editor = self.editor();
+        let seen = editor.shown_selection();
+        let source = editor.text()[editor.source_selection()].to_owned();
+        if !seen.is_empty() {
+            self.copied = Some((seen.clone(), source));
+        }
+        seen
+    }
+
+    /// The file of the picture that is selected, and how the text writes it.
+    /// `None` when the selection is something else.
+    pub fn copied_picture(&mut self) -> Option<(PathBuf, String)> {
+        if self.focus != Focus::Page {
+            return None;
+        }
+        let tab = &self.tabs[self.active];
+        let (_, image) = tab.editor.selected_picture()?;
+        let path = assets::resolve(&image.src, tab.file.folder())
+            .unwrap_or_else(|| PathBuf::from(&image.src));
+        let written = tab.editor.text()[tab.editor.selection()].trim().to_owned();
+        Some((path, written))
+    }
+
+    /// The selection as it is written.
+    pub fn copied_source(&mut self) -> String {
+        if let Some(field) = self.field() {
+            return field.selected().to_owned();
+        }
+        let editor = self.editor();
+        editor.text()[editor.source_selection()].to_owned()
     }
 
     pub fn cut(&mut self) {
@@ -1005,23 +1110,13 @@ impl Shell {
         self.hot.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, t)| *t)
     }
 
-    /// Is the mouse over the triangle that opens a dropdown?
-    pub fn over_fold(&mut self) -> bool {
-        let (x, y) = self.mouse;
-        let page = self.page();
-        if self.menu.is_some() || self.target(x, y).is_some() || !page.contains(x, y) {
-            return false;
-        }
-        let editor = self.editor();
-        let y = y - page.y + editor.scroll;
-        editor.triangle_at(x - page.x, y).is_some()
-    }
-
     /// Is the mouse over something to type in?
     pub fn over_text(&self) -> bool {
         let (x, y) = self.mouse;
         match self.target(x, y) {
-            Some(target) => matches!(target, Target::FindField | Target::ReplaceField),
+            Some(target) => {
+                matches!(target, Target::FindField | Target::ReplaceField | Target::PopupField)
+            }
             None => {
                 let bar = self.px(14.0);
                 let over = |page: Rect| page.contains(x, y) && x < page.x + page.w - bar;
@@ -1033,6 +1128,10 @@ impl Shell {
     pub fn mouse_down(&mut self, extend: bool) -> Outcome {
         let (x, y) = self.mouse;
         let target = self.target(x, y);
+        // A click away from the box leaves it as it was.
+        if self.popup.is_some() && !matches!(target, Some(Target::PopupField | Target::Nothing)) {
+            self.close_popup(false);
+        }
         if let Some(menu) = &self.menu {
             let which = menu.which;
             match target {
@@ -1082,9 +1181,12 @@ impl Shell {
             }
             Target::CloseTab(i) => return Outcome::Ask(Command::CloseTab(i)),
             Target::NewTab => return self.run(Command::New),
-            Target::FindField | Target::ReplaceField => {
-                let find = target == Target::FindField;
-                self.focus = if find { Focus::Find } else { Focus::Replace };
+            Target::FindField | Target::ReplaceField | Target::PopupField => {
+                self.focus = match target {
+                    Target::FindField => Focus::Find,
+                    Target::ReplaceField => Focus::Replace,
+                    _ => Focus::Popup,
+                };
                 let area = self.hot.iter().find(|(_, t)| *t == target).map(|(r, _)| *r);
                 let left = area.map_or(0.0, |r| r.x + self.px(8.0));
                 let shown = self.field().unwrap().text().to_owned();
@@ -1120,6 +1222,13 @@ impl Shell {
             let inside = y >= thumb.y && y < thumb.y + thumb.h;
             self.scroll_grab = Some(if inside { y - thumb.y } else { thumb.h / 2.0 });
             self.drag_scroll(y);
+            return Outcome::Done;
+        }
+        let editor = self.editor();
+        if let Some((row, area)) = editor.language_at(x, y + editor.scroll) {
+            let at = (page.x + area.x, page.y + area.y - editor.scroll);
+            let language = editor.language(row);
+            self.ask(popups::Asks::Language(row), &language, Some(at));
             return Outcome::Done;
         }
         let editor = self.editor();
@@ -1178,7 +1287,10 @@ impl Shell {
         let hover = self.target(x, y);
         let picture = self.picture_at_mouse(hover);
         let same_picture = std::mem::replace(&mut self.picture, picture) == picture;
-        if hover == self.hover && same_picture {
+        let link = self.link_under_mouse();
+        let same_link = link == self.link_tip;
+        self.link_tip = link;
+        if hover == self.hover && same_picture && same_link {
             return Outcome::Ignored;
         }
         self.hover = hover;
@@ -1208,7 +1320,8 @@ impl Shell {
             return;
         }
         // What was under the mouse has moved away.
-        self.picture = None;
+        (self.picture, self.link_tip) = (None, None);
+        self.close_popup(false);
         match self.target(self.mouse.0, self.mouse.1) {
             Some(Target::Heading(_) | Target::Outline) => {
                 let outline = &mut self.tab().outline;
@@ -1273,14 +1386,17 @@ impl Shell {
         let theme = self.ui.theme;
         painter.begin(theme.background);
         self.draw_pages(painter);
+        self.draw_selected_picture(painter);
         self.draw_picture_controls(painter);
         self.draw_outline(painter, self.document_area());
         self.draw_toolbar(painter);
         self.draw_tabs(painter);
         self.draw_find(painter);
         self.draw_status(painter);
+        self.draw_popup(painter);
         self.draw_menus(painter);
         self.draw_tip(painter);
+        self.draw_link_tip(painter);
         painter.finish();
     }
 
@@ -1330,6 +1446,8 @@ impl Shell {
         }
         let Some((which, chosen)) = open else { return };
         let button = self.hot.iter().rfind(|(_, t)| *t == Target::Menu(which)).map(|(r, _)| *r);
+        let pointer = Rect { x: self.context.0, y: self.context.1, w: 0.0, h: 0.0 };
+        let button = button.or((which == CONTEXT).then_some(pointer));
         let Some(button) = button else {
             // The toolbar changed, and the button is gone.
             self.menu = None;
@@ -1343,6 +1461,13 @@ impl Shell {
         let (line, edge) = (self.px(9.0), self.px(5.0));
         // Squeeze a long menu into a low window.
         let lines = items.iter().filter(|i| matches!(i, Item::Line)).count();
+        // The right-click menu moves up when it would not fit below.
+        let tall = (items.len() - lines) as f32 * self.px(27.0) + lines as f32 * line + 2.0 * edge;
+        let top = if which == CONTEXT {
+            top.min(self.height - tall - edge).max(0.0)
+        } else {
+            top
+        };
         let room = self.height - top - 3.0 * edge - lines as f32 * line;
         let row = self.px(27.0).min((room / (items.len() - lines) as f32).floor());
         let height_of = |item: &Item| if matches!(item, Item::Line) { line } else { row };
@@ -1560,6 +1685,7 @@ impl Shell {
         let theme = self.ui.theme;
         let focused = match self.focus {
             Focus::Page => false,
+            Focus::Popup => target == Target::PopupField,
             Focus::Find => target == Target::FindField,
             Focus::Replace => target == Target::ReplaceField,
         };

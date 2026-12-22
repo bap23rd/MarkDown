@@ -720,3 +720,51 @@ fn a_picture_is_resized_by_its_corner_and_wrapped_by_its_buttons() {
     w.click(Target::Wrap(Some(markdown_core::parse::Side::Left)));
     assert_eq!(w.text(), "<img src=\"p.png\" alt=\"p\" width=200 float=left>\n\nwords");
 }
+
+mod popups {
+    use markdown::shell::{Command, Custom, Shell};
+    use markdown::settings::Settings;
+    use std::sync::Arc;
+    use winit::keyboard::{Key, ModifiersState, NamedKey};
+
+    fn shell(text: &str) -> Shell {
+        let mut shell = Shell::new(1.0, Settings::default(), Arc::new(|| {}));
+        shell.resize(1100.0, 750.0);
+        shell.insert(text);
+        shell
+    }
+
+    fn typed(shell: &mut Shell, text: &str) {
+        for c in text.chars() {
+            let key = Key::Character(c.to_string().into());
+            shell.key(&key, Some(&c.to_string()), ModifiersState::empty());
+        }
+        shell.key(&Key::Named(NamedKey::Enter), None, ModifiersState::empty());
+    }
+
+    #[test]
+    fn custom_values_are_typed_into_a_box() {
+        let mut s = shell("word");
+        s.run(Command::SelectAll);
+        s.run(Command::Custom(Custom::Colour));
+        typed(&mut s, "ff8800");
+        assert_eq!(s.editor().text(), "<c #ff8800>word</c>");
+        s.run(Command::Custom(Custom::Lines));
+        // One out of range keeps the box open.
+        typed(&mut s, "9");
+        assert!(!s.on_page());
+        s.key(&Key::Named(NamedKey::Escape), None, ModifiersState::empty());
+        assert!(s.on_page());
+    }
+
+    #[test]
+    fn copying_as_seen_pastes_back_with_its_styling() {
+        let mut s = shell("a **b** c");
+        s.run(Command::SelectAll);
+        let seen = s.copied();
+        assert_eq!(seen, "a b c");
+        assert_eq!(s.copied_source(), "a **b** c");
+        s.paste(&seen);
+        assert_eq!(s.editor().text(), "a **b** c");
+    }
+}

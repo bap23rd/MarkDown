@@ -26,6 +26,9 @@ pub const LETTER_SPACINGS: [(&str, &str); 4] =
 pub const LINE_SPACINGS: [(&str, &str); 4] =
     [("1.2", "1.2 lines"), ("1.5", "1.5 lines"), ("2", "Double"), ("2.5", "2.5 lines")];
 
+/// Stands for a value that none of the lists has.
+pub const OTHER: &str = "custom";
+
 /// A tag of ours in the text.
 struct Tagged {
     element: Range<usize>,
@@ -284,7 +287,7 @@ impl Editor {
         };
         let listed = |name: &str, list: &[(&'static str, &str)]| {
             let value = holding(name)?;
-            list.iter().map(|(v, _)| *v).find(|v| same(v, &value))
+            Some(list.iter().map(|(v, _)| *v).find(|v| same(v, &value)).unwrap_or(OTHER))
         };
         for (name, format) in
             [("u", Format::Underline), ("sup", Format::Superscript), ("sub", Format::Subscript)]

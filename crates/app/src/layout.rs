@@ -93,8 +93,8 @@ pub struct RowLayout {
     pub indent: f32,
     pub floats_in: Vec<Float>,
     pub floats_out: Vec<Float>,
-    /// The selection this was laid out for, which decides revealed syntax.
-    pub revealed: Option<Range<usize>>,
+    /// Where a block of code names its language, and what it says.
+    pub language: Option<(Rect, String)>,
 }
 
 pub struct Engine {
@@ -175,19 +175,17 @@ impl Engine {
         (12.0 * self.scale).round()
     }
 
-    /// `text` is the whole document; `cursor` is the selection within this row.
+    /// `text` is the whole document.
     pub fn row(
         &mut self,
         text: &str,
         row: &Row,
-        cursor: Option<Range<usize>>,
         width: f32,
         floats_in: Vec<Float>,
         images: &mut Images,
     ) -> RowLayout {
         let s = self.scale;
         let base = row.range.start;
-        let relative = cursor.clone().map(|c| c.start - base..c.end - base);
         let mut out = RowLayout {
             base,
             height: 0.0,
@@ -196,7 +194,7 @@ impl Engine {
             indent: self.indent(&row.containers),
             floats_in: floats_in.clone(),
             floats_out: vec![],
-            revealed: relative,
+            language: None,
         };
         let mut floats = floats_in;
         let inner = (width - out.indent).max(40.0 * s);
@@ -210,7 +208,7 @@ impl Engine {
             }
             RowKind::Table { align } => {
                 let top = clear(&mut floats);
-                self.table(text, row, align, cursor, inner, top, images, &mut out);
+                self.table(text, row, align, inner, top, images, &mut out);
             }
             kind => {
                 let boxed = matches!(kind, RowKind::Code { .. });
@@ -224,6 +222,19 @@ impl Engine {
                     _ => 0.0,
                 };
                 let top = above + if boxed { clear(&mut floats) } else { 0.0 };
+                let mut header = 0.0;
+                if let RowKind::Code { language } = kind
+                    && !self.source_mode
+                {
+                    header = (24.0 * s).round();
+                    let area = Rect {
+                        x: out.indent + 8.0 * s,
+                        y: top + 6.0 * s,
+                        w: (150.0 * s).round(),
+                        h: (22.0 * s).round(),
+                    };
+                    out.language = Some((area, language.clone()));
+                }
                 let shifted: Vec<Float> = floats
                     .iter()
                     .map(|f| Float { top: f.top - top, bottom: f.bottom - top, ..*f })
@@ -236,11 +247,11 @@ impl Engine {
                     floats: &shifted,
                 };
                 let (mut text_box, height, added) =
-                    self.flow(text, &row.content[0], cursor, flow, images);
+                    self.flow(text, &row.content[0], flow, images);
                 text_box.x = out.indent + before;
-                text_box.y = top + pad_y;
+                text_box.y = top + pad_y + header;
                 let below = if *kind == RowKind::Heading(1) { 5.0 * s } else { 0.0 };
-                out.height = (top + height + 2.0 * pad_y + below).round();
+                out.height = (top + height + header + 2.0 * pad_y + below).round();
                 text_box.area = Rect { x: 0.0, y: 0.0, w: width, h: out.height };
                 text_box.range = 0..row.range.len();
                 floats.extend(
@@ -263,7 +274,6 @@ impl Engine {
         text: &str,
         row: &Row,
         align: &[Align],
-        cursor: Option<Range<usize>>,
         width: f32,
         top: f32,
         images: &mut Images,
@@ -272,11 +282,6 @@ impl Engine {
         let s = self.scale;
         let columns = align.len().max(1);
         let (pad_x, pad_y) = (11.0 * s, 5.0 * s);
-        // Reveal syntax only in the cell being edited, not the whole table.
-        let cell_cursor = |c: &Content| {
-            cursor.clone().filter(|r| r.end >= c.range.start && r.start <= c.range.end)
-        };
-
         // Share the width by content, but never below what the longest word
         // needs while there is room.
         let mut widest = vec![0f32; columns];
@@ -333,7 +338,7 @@ impl Engine {
                     floats: &[],
                 };
                 let (mut cell, height, _) =
-                    self.flow(text, content, cell_cursor(content), flow, images);
+                    self.flow(text, content, flow, images);
                 cell.x = xs[c] + pad_x;
                 cell.y = y + pad_y;
                 cell.range =
@@ -357,12 +362,11 @@ impl Engine {
         &mut self,
         text: &str,
         content: &Content,
-        cursor: Option<Range<usize>>,
         flow: Flow<'_>,
         images: &mut Images,
     ) -> (TextBox, f32, Vec<Float>) {
         let s = self.scale;
-        let shown = view::show(text, content, cursor);
+        let shown = view::show(text, content, None);
         let (mut layout, placed) =
             self.build(&shown, flow.kind, flow.header, flow.width, images);
 
@@ -515,17 +519,7 @@ impl Engine {
         if let RowKind::Code { language } = kind
             && !self.source_mode
         {
-            // Leave out the fences, which show while the cursor is inside.
-            let mut inside = 0..shown.text.len();
-            for (range, _) in shown.styles.iter().filter(|(_, style)| style.syntax) {
-                if range.start == inside.start {
-                    inside.start = range.end;
-                } else if range.end == inside.end {
-                    inside.end = range.start;
-                }
-            }
-            for (range, token) in code::highlight(language, &shown.text[inside.clone()]) {
-                let range = range.start + inside.start..range.end + inside.start;
+            for (range, token) in code::highlight(language, &shown.text) {
                 let ink = Ink { color: theme.code.of(token), background: None };
                 builder.push(StyleProperty::Brush(ink), range);
             }

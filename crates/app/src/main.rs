@@ -1,6 +1,7 @@
 //! The window: turns input into editor commands and shows the result.
 #![windows_subsystem = "windows"]
 
+mod modal;
 mod setup;
 
 use std::num::NonZeroU32;
@@ -9,6 +10,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::modal::modal;
 use markdown::assets::{self, Source};
 use markdown::layout::Rect;
 use markdown::package;
@@ -24,6 +26,13 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::ModifiersState;
 use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
 use winit::window::{CursorIcon, Icon, Theme, Window, WindowId};
+
+struct CopiedPicture {
+    /// Changes whenever anything puts something on the clipboard.
+    sequence: u32,
+    folder: Option<PathBuf>,
+    written: String,
+}
 
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -64,6 +73,9 @@ struct Main {
     painter: Painter,
     shell: Shell,
     clipboard: Option<arboard::Clipboard>,
+    /// The picture last copied from here, so that pasting it back into the same
+    /// folder links the file again rather than making another.
+    copied: Option<CopiedPicture>,
     modifiers: ModifiersState,
     /// Files are being dropped, and the first has been placed.
     dropping: bool,
@@ -115,6 +127,7 @@ impl ApplicationHandler<()> for App {
             painter: Painter::new(1, 1),
             shell: Shell::new(window.scale_factor() as f32, settings, wake),
             clipboard: None,
+            copied: None,
             modifiers: ModifiersState::empty(),
             dropping: false,
             stale: true,
@@ -218,7 +231,7 @@ impl ApplicationHandler<()> for App {
                 let icon = match main.shell.resize_corner() {
                     Some(Side::Left) => CursorIcon::NeswResize,
                     Some(Side::Right) => CursorIcon::NwseResize,
-                    None if main.shell.over_fold() => CursorIcon::Pointer,
+                    None if main.shell.over_control() => CursorIcon::Pointer,
                     None if main.shell.over_text() => CursorIcon::Text,
                     None => CursorIcon::Default,
                 };
@@ -230,6 +243,7 @@ impl ApplicationHandler<()> for App {
                         main.shell.mouse_down(main.modifiers.shift_key())
                     }
                     (MouseButton::Left, ElementState::Released) => main.shell.mouse_up(),
+                    (MouseButton::Right, ElementState::Pressed) => main.shell.right_down(),
                     (MouseButton::Middle, ElementState::Pressed) => main.shell.middle_down(),
                     _ => Outcome::Ignored,
                 };
@@ -370,7 +384,8 @@ impl Main {
     fn run(&mut self, command: Command) {
         match command {
             Command::Open => {
-                let paths = open_dialog(&self.window).pick_files().unwrap_or_default();
+                let dialog = open_dialog(&self.window);
+                let paths = modal(&self.window, || dialog.pick_files()).unwrap_or_default();
                 paths.iter().for_each(|path| self.open(path));
             }
             Command::OpenRecent(i) => {
@@ -389,22 +404,30 @@ impl Main {
                     self.shell.close_tab(i);
                 }
             }
-            Command::Copy => self.copy(),
+            Command::Copy => {
+                self.copy();
+            }
+            Command::CopySource => {
+                let text = self.shell.copied_source();
+                self.set_clipboard(text);
+            }
             Command::CopyPlain(flavor) => {
                 let text = self.shell.plain_copy(flavor);
                 self.set_clipboard(text);
             }
             Command::Export(flavor) => self.export(flavor),
             Command::Cut => {
-                self.copy();
-                self.shell.cut();
+                // Nothing is removed that could not be copied.
+                if self.copy() {
+                    self.shell.cut();
+                }
             }
             Command::Paste => self.paste(),
             Command::Picture => {
-                let files = rfd::FileDialog::new()
+                let dialog = rfd::FileDialog::new()
                     .set_parent(&self.window)
-                    .add_filter("Pictures", assets::PICTURES)
-                    .pick_files();
+                    .add_filter("Pictures", assets::PICTURES);
+                let files = modal(&self.window, || dialog.pick_files());
                 for file in files.unwrap_or_default() {
                     self.add_picture(Source::File(file));
                 }
@@ -421,9 +444,30 @@ impl Main {
         self.clipboard.as_mut()
     }
 
-    fn copy(&mut self) {
+    /// Returns false if there was something to copy and it failed.
+    fn copy(&mut self) -> bool {
+        if let Some((path, written)) = self.shell.copied_picture() {
+            return self.copy_picture(&path, written);
+        }
         let text = self.shell.copied();
         self.set_clipboard(text);
+        true
+    }
+
+    fn copy_picture(&mut self, path: &Path, written: String) -> bool {
+        let result = picture_at(path).and_then(|picture| {
+            let clipboard = self.clipboard().ok_or_else(|| {
+                std::io::Error::other("The clipboard is not available.")
+            })?;
+            clipboard.set_image(picture).map_err(std::io::Error::other)
+        });
+        if let Err(error) = result {
+            self.report("Could not copy", path, &error);
+            return false;
+        }
+        let folder = self.shell.tab().file.folder().map(Path::to_owned);
+        self.copied = Some(CopiedPicture { sequence: clipboard_sequence(), folder, written });
+        true
     }
 
     fn set_clipboard(&mut self, text: String) {
@@ -435,6 +479,13 @@ impl Main {
     }
 
     fn paste(&mut self) {
+        let folder = self.shell.tab().file.folder().map(Path::to_owned);
+        let own = self.copied.as_ref().filter(|c| {
+            c.sequence == clipboard_sequence() && c.folder == folder && self.shell.on_page()
+        });
+        if let Some(own) = own {
+            return self.shell.paste(&own.written);
+        }
         let Some(clipboard) = self.clipboard() else { return };
         // Spreadsheets and the like offer a picture of their text as well.
         if let Ok(text) = clipboard.get_text() {
@@ -481,8 +532,10 @@ impl Main {
         let known = file.path.clone().filter(|_| !choose);
         let name = if file.path.is_some() { file.name() } else { "Untitled.md".into() };
         let package = file.path.as_deref().is_some_and(package::is_package);
-        let target =
-            known.or_else(|| save_dialog(&self.window, package).set_file_name(name).save_file());
+        let target = known.or_else(|| {
+            let dialog = save_dialog(&self.window, package).set_file_name(name);
+            modal(&self.window, || dialog.save_file())
+        });
         let Some(path) = target else { return false };
         match self.shell.save(path.clone()) {
             Ok(()) => true,
@@ -507,7 +560,7 @@ impl Main {
         if let Some(folder) = path.parent().filter(|f| !f.as_os_str().is_empty()) {
             dialog = dialog.set_directory(folder);
         }
-        let Some(target) = dialog.save_file() else { return };
+        let Some(target) = modal(&self.window, || dialog.save_file()) else { return };
         if let Err(error) = self.shell.export(target.clone(), flavor) {
             self.report("Could not export", &target, &error);
         }
@@ -522,14 +575,13 @@ impl Main {
         self.shell.show_tab(tab);
         self.stale = true;
         self.present();
-        let answer = MessageDialog::new()
+        let dialog = MessageDialog::new()
             .set_parent(&self.window)
             .set_level(MessageLevel::Warning)
             .set_title("MarkDown")
             .set_description(format!("Save changes to {}?", self.shell.tab().file.name()))
-            .set_buttons(MessageButtons::YesNoCancel)
-            .show();
-        match answer {
+            .set_buttons(MessageButtons::YesNoCancel);
+        match modal(&self.window, || dialog.show()) {
             MessageDialogResult::Yes => self.save(false),
             MessageDialogResult::No => true,
             _ => false,
@@ -543,12 +595,12 @@ impl Main {
     }
 
     fn report(&self, what: &str, path: &Path, error: &std::io::Error) {
-        MessageDialog::new()
+        let dialog = MessageDialog::new()
             .set_parent(&self.window)
             .set_level(MessageLevel::Error)
             .set_title("MarkDown")
-            .set_description(format!("{what} {}\n\n{error}", path.display()))
-            .show();
+            .set_description(format!("{what} {}\n\n{error}", path.display()));
+        modal(&self.window, || dialog.show());
     }
 }
 
@@ -570,6 +622,29 @@ fn mouse_position(window: &Window) -> Option<(f32, f32)> {
     let known = unsafe { GetCursorPos(&mut point) } != 0;
     let corner = window.inner_position().ok()?;
     known.then(|| ((point.x - corner.x) as f32, (point.y - corner.y) as f32))
+}
+
+/// The pixels of a picture file, ready for the clipboard.
+fn picture_at(path: &Path) -> std::io::Result<arboard::ImageData<'static>> {
+    let picture = image::ImageReader::open(path)?
+        .with_guessed_format()?
+        .decode()
+        .map_err(std::io::Error::other)?
+        .into_rgba8();
+    Ok(arboard::ImageData {
+        width: picture.width() as usize,
+        height: picture.height() as usize,
+        bytes: picture.into_raw().into(),
+    })
+}
+
+fn clipboard_sequence() -> u32 {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetClipboardSequenceNumber() -> u32;
+    }
+    // SAFETY: takes nothing and only reads a counter.
+    unsafe { GetClipboardSequenceNumber() }
 }
 
 fn window_theme(dark: bool) -> Theme {

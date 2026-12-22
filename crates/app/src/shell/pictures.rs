@@ -112,6 +112,23 @@ impl Shell {
         Some(if image.float == Some(Side::Right) { Side::Left } else { Side::Right })
     }
 
+    /// An outline round the picture that Copy would take.
+    pub(super) fn draw_selected_picture(&mut self, painter: &mut Painter) {
+        let Some((at, _)) = self.editor().selected_picture() else { return };
+        let Some(Rect { x, y, w, h }) = self.picture_on_screen(at) else { return };
+        let (page, color, line) = (self.page(), self.ui.theme.link, self.px(2.0));
+        painter.clip(page, |painter| {
+            for edge in [
+                Rect { x, y, w, h: line },
+                Rect { x, y: y + h - line, w, h: line },
+                Rect { x, y, w: line, h },
+                Rect { x: x + w - line, y, w: line, h },
+            ] {
+                painter.fill(edge, color);
+            }
+        });
+    }
+
     pub(super) fn draw_picture_controls(&mut self, painter: &mut Painter) {
         let Some(at) = self.resize.map(|r| r.at).or(self.picture) else { return };
         let Some(rect) = self.picture_on_screen(at) else { return };

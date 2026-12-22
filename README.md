@@ -45,6 +45,10 @@ Paste or drop a picture to add it. It is stored beside the document, in
 `Notes.assets` for `Notes.md`, or inside the file for `.mdp`. Point at a picture
 to drag its corner to a new size, or to put text beside it.
 
+Live view never shows the characters that style the text; Source view does.
+Click the box above a block of code to name its language, and right-click for
+the ways to copy.
+
 ## Beyond Markdown
 
 The toolbar adds text colour, highlight, underline, superscript, subscript,

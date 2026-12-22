@@ -100,7 +100,7 @@ impl Editor {
             ("`", Format::Code),
         ] {
             let on = |c: &Content| enclosing(self.text(), c, &selection, mark).is_some();
-            if row.content.iter().any(on) {
+            if row.content.iter().any(on) || self.pending.contains(&mark) {
                 found.push(format);
             }
         }
@@ -191,6 +191,21 @@ impl Editor {
                 return self.make(unwrap(&element, n));
             }
             if word_at(text, head).is_none() {
+                if !self.engine.source_mode {
+                    // Kept until there is something to put it round.
+                    let mark = match mark {
+                        "**" => "**",
+                        "*" => "*",
+                        "~~" => "~~",
+                        _ => "`",
+                    };
+                    drop(rows);
+                    match self.pending.iter().position(|m| *m == mark) {
+                        Some(i) => drop(self.pending.remove(i)),
+                        None => self.pending.push(mark),
+                    }
+                    return;
+                }
                 if mark == "~~" && matches!(row.kind, RowKind::Blank { .. }) {
                     return; // `~~~~` would open a code block.
                 }

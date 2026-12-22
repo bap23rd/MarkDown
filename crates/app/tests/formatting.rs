@@ -79,10 +79,7 @@ fn marks() {
     check(Bold, "some wo|rd here", "some **wo|rd** here");
     check(Bold, "some **wo|rd** here", "some wo|rd here");
     // Switch on, type, switch off.
-    check(Bold, "a |", "a **|**");
-    check(Bold, "a **|**", "a |");
     check(Bold, "a **b|** c", "a **b**| c");
-    check(Bold, "|", "**|**");
 }
 
 #[test]

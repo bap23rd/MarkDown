@@ -44,8 +44,18 @@ pub fn show(text: &str, content: &Content, cursor: Option<Range<usize>>) -> Show
             PieceKind::Syntax(owner) => {
                 if touches(owner.map_or(&content.range, |i| &content.elements[i])) {
                     out.push(source, written, Style::syntax(), true);
+                } else if owner.is_none()
+                    && !out.text.is_empty()
+                    && written.chars().all(|c| c == ' ' || c == '\t')
+                {
+                    // Spaces style nothing, and typing one must move the cursor.
+                    out.push(source, written, Style::default(), true);
                 } else {
+                    // The block's own syntax at the start is stepped over like
+                    // a prefix: typing goes after it.
+                    let leading = owner.is_none() && out.text.is_empty();
                     out.push(source, "", Style::default(), false);
+                    out.segments.last_mut().unwrap().prefix = leading;
                 }
             }
             PieceKind::Image(element, image) => {
