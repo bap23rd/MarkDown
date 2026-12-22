@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use markdown_core::{Author, Edit};
 use serde_json::{Value, json};
 
-use super::{Focus, Shell, Tab};
+use super::{Focus, Half, Shell, Tab};
+use crate::file::File;
 use crate::comments::{self, Comment, Thread};
 use crate::package;
 
@@ -36,6 +37,14 @@ impl Shell {
                 Ok(answer)
             }
             "edit_document" => self.agent_edit(args),
+            "new_document" => Ok(self.agent_new(args)),
+            "close_document" => self.agent_close(args),
+            "read_checklist" => {
+                let i = self.wanted(args)?;
+                Ok(json!({ "items": items(&self.tabs[i]) }))
+            }
+            "add_checklist_items" => self.agent_add_items(args, who),
+            "update_checklist_item" => self.agent_update_item(args),
             "list_comments" => {
                 let i = self.wanted(args)?;
                 Ok(json!({ "comments": threads(&mut self.tabs[i]) }))
@@ -81,6 +90,7 @@ impl Shell {
             "active": active,
             "unsaved_changes": tab.is_dirty(),
             "open_comments": open,
+            "checklist": { "done": tab.checklist.progress().0, "total": tab.checklist.progress().1 },
         })
     }
 
@@ -129,8 +139,14 @@ impl Shell {
             self.close_popup(false);
             (self.picture, self.resize) = (None, None);
         }
-        let draft = self.panel.draft_range(i, self.tabs[i].editor.doc.revision());
+        let before = self.tabs[i].editor.doc.revision();
+        let draft = self.panel.draft_range(i, before);
         self.tabs[i].editor.apply_as(AGENT, &edits);
+        // Still only the agent's work, if it was until now.
+        let tab = &mut self.tabs[i];
+        if tab.draft == Some(before) {
+            tab.draft = Some(tab.editor.doc.revision());
+        }
         // A comment being written stays on the words it was about.
         if let Some(range) = draft {
             let moved = |p: usize, after| edits.iter().fold(p, |p, e| e.map(p, after));
@@ -159,10 +175,95 @@ impl Shell {
         tab.comments.threads.push(Thread::new(id, comment));
         tab.comments.unsaved = true;
         self.apply_agent(i, edits);
+        if !self.panel.open {
+            self.show_side(Half::Comments);
+        }
         self.open_panel(true);
         let package = self.tabs[i].file.path.as_deref().is_some_and(package::is_package);
         let note = (!package).then_some("Comments are only kept if it is saved as a .mdp file.");
         Ok(json!({ "comment": id, "note": note }))
+    }
+
+    /// A tab to draft in, leaving the user where they are.
+    fn agent_new(&mut self, args: &Value) -> Value {
+        let front = self.tabs[self.active].id;
+        self.add_tab(String::new(), File::default());
+        let made = self.active;
+        self.tabs[made].draft = Some(self.tabs[made].editor.doc.revision());
+        if let Some(text) = args["text"].as_str().filter(|t| !t.is_empty()) {
+            let edit = Edit::new(0..0, text.replace("\r\n", "\n"));
+            self.apply_agent(made, vec![edit]);
+        }
+        self.active = self.tabs.iter().position(|t| t.id == front).unwrap_or(made);
+        self.arrange();
+        self.describe(made)
+    }
+
+    /// Only a draft of the agent's own, that nothing would be lost with.
+    fn agent_close(&mut self, args: &Value) -> Answer {
+        if args["document"].is_null() {
+            return Err("Say which draft, by its number.".into());
+        }
+        let i = self.wanted(args)?;
+        let tab = &self.tabs[i];
+        let untouched = tab.draft == Some(tab.editor.doc.revision())
+            && tab.file.path.is_none()
+            && tab.comments.threads.is_empty()
+            && tab.checklist.items.is_empty();
+        if !untouched {
+            return Err("Only a draft made with new_document, not saved and not touched by the \
+                        user, can be closed. Leave it for them."
+                .into());
+        }
+        self.close_tab(i);
+        Ok(json!({ "closed": true }))
+    }
+
+    fn agent_add_items(&mut self, args: &Value, who: &str) -> Answer {
+        let i = self.wanted(args)?;
+        let texts: Vec<&str> = args["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.as_str().map(str::trim).filter(|t| !t.is_empty()))
+            .collect();
+        if texts.is_empty() {
+            return Err("Give items, a list of what to add.".into());
+        }
+        let list = &mut self.tabs[i].checklist;
+        let added: Vec<u32> = texts.into_iter().map(|t| list.add(t, who)).collect();
+        if !self.panel.open {
+            self.show_side(Half::Checklist);
+            self.open_panel(true);
+        }
+        let path = self.tabs[i].file.path.as_deref();
+        let note = (!path.is_some_and(package::is_package))
+            .then_some("A checklist is only kept if it is saved as a .mdp file.");
+        Ok(json!({ "added": added, "note": note }))
+    }
+
+    fn agent_update_item(&mut self, args: &Value) -> Answer {
+        let i = self.wanted(args)?;
+        let id = args["item"].as_u64().and_then(|n| u32::try_from(n).ok());
+        let id = id.ok_or("Say which item, by its number.")?;
+        let list = &mut self.tabs[i].checklist;
+        let missing = "There is no such item. Use read_checklist.";
+        if args["remove"] == true {
+            list.remove(id).ok_or(missing)?;
+            return Ok(json!({ "removed": true }));
+        }
+        let text = args["text"].as_str().map(str::trim).filter(|t| !t.is_empty());
+        let done = args["done"].as_bool();
+        if text.is_none() && done.is_none() {
+            return Err("Give done, text or remove.".into());
+        }
+        let item = list.item(id).ok_or(missing)?;
+        if let Some(text) = text {
+            item.text = text.to_owned();
+        }
+        item.done = done.unwrap_or(item.done);
+        list.unsaved = true;
+        Ok(json!({ "updated": true }))
     }
 
     /// Change a thread that is there to be seen.
@@ -190,10 +291,15 @@ impl Shell {
             )?,
         };
         let front = std::mem::replace(&mut self.active, i);
-        let lost = !package::is_package(&path) && self.has_comments();
-        let saved = match lost {
-            true => Err("Plain Markdown cannot keep comments. Give a `path` ending .mdp.".into()),
-            false => self.save(path.clone()).map_err(|e| format!("Could not save: {e}")),
+        let lost = !package::is_package(&path) && self.has_extras();
+        let saved = if lost {
+            Err("Plain Markdown cannot keep comments or a checklist. Give a `path` ending .mdp.".into())
+        } else if self.overwrites_changes(&path) {
+            Err("Something else changed the file since it was opened, so it was not saved. Tell \
+                 the user; do not overwrite it."
+                .into())
+        } else {
+            self.save(path.clone()).map_err(|e| format!("Could not save: {e}"))
         };
         self.active = front;
         if self.focus == Focus::Comment {
@@ -221,6 +327,13 @@ fn new_file(path: &str, own: Option<&Path>) -> Result<PathBuf, String> {
         std::fs::create_dir_all(folder).map_err(|e| format!("Could not make that folder: {e}"))?;
     }
     Ok(path.to_owned())
+}
+
+fn items(tab: &Tab) -> Vec<Value> {
+    let item = |i: &crate::checklist::Item| {
+        json!({ "item": i.id, "text": i.text, "done": i.done, "added_by": i.by })
+    };
+    tab.checklist.items.iter().map(item).collect()
 }
 
 /// The threads whose marks are in the text, with what they are about.

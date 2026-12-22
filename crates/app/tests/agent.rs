@@ -109,7 +109,7 @@ fn an_agent_reaches_the_app_only_with_the_secret() {
     let replies: Vec<Value> =
         String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(replies.len(), 3, "a notification gets no answer");
-    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 14);
     assert!(replies[2]["result"]["content"][0]["text"].as_str().unwrap().contains("hello"));
 
     let found = folder.join("agent.json");
@@ -166,4 +166,196 @@ fn a_package_takes_in_pictures_added_after_it_was_saved() {
     assert!(s.editor().text().contains("](assets/dot.png)"), "{}", s.editor().text());
     assert!(!s.tab().is_dirty());
     let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn a_file_changed_elsewhere_is_noticed_before_it_is_replaced() {
+    let folder = std::env::temp_dir().join(format!("markdown-changed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    for name in ["a.md", "a.mdp"] {
+        let path = folder.join(name);
+        let mut s = shell("hello");
+        s.save(path.clone()).unwrap();
+        assert!(!s.overwrites_changes(&path), "{name}: our own save");
+        // Rewritten with the same contents is no change.
+        std::fs::write(&path, std::fs::read(&path).unwrap()).unwrap();
+        assert!(!s.overwrites_changes(&path));
+        std::fs::write(&path, "theirs").unwrap();
+        assert!(s.overwrites_changes(&path), "{name}");
+        assert!(!s.overwrites_changes(&folder.join("other.md")));
+        let refused = ask(&mut s, "save_document", json!({})).unwrap_err();
+        assert!(refused.contains("not saved"), "{refused}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs");
+        // Saving anyway, as the user may, settles it.
+        s.save(path.clone()).unwrap();
+        assert!(!s.overwrites_changes(&path));
+        std::fs::remove_file(&path).unwrap();
+        assert!(!s.overwrites_changes(&path));
+    }
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn a_draft_is_written_aside_and_closed_only_if_untouched() {
+    let mut s = shell("the main document");
+    let made = ask(&mut s, "new_document", json!({ "text": "rough" })).unwrap();
+    let draft = made["document"].as_u64().unwrap();
+    assert_eq!(s.editor().text(), "the main document", "the user is not moved");
+    ask(&mut s, "edit_document", json!({ "document": draft, "append": "notes" })).unwrap();
+    let read = ask(&mut s, "read_document", json!({ "document": draft })).unwrap();
+    assert_eq!(read["text"], "rough\n\nnotes");
+    assert!(ask(&mut s, "close_document", json!({})).is_err());
+    ask(&mut s, "close_document", json!({ "document": draft })).unwrap();
+    assert_eq!(s.tabs.len(), 1);
+
+    // Once the user has typed in it, it is theirs.
+    let made = ask(&mut s, "new_document", json!({})).unwrap();
+    let draft = made["document"].clone();
+    s.show_tab(1);
+    s.insert("mine");
+    ask(&mut s, "edit_document", json!({ "document": draft, "append": "more" })).unwrap();
+    assert!(ask(&mut s, "close_document", json!({ "document": draft })).is_err());
+    // As are the user's own documents, always.
+    s.show_tab(0);
+    let own = ask(&mut s, "read_document", json!({})).unwrap()["document"].clone();
+    assert!(ask(&mut s, "close_document", json!({ "document": own })).is_err());
+}
+
+#[test]
+fn a_checklist_is_shared_and_kept_in_the_package() {
+    let folder = std::env::temp_dir().join(format!("markdown-checklist-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    let mut s = shell("plan");
+    let added = ask(&mut s, "add_checklist_items", json!({ "items": ["one", "two", " "] })).unwrap();
+    assert_eq!(added["added"], json!([1, 2]));
+    assert!(added["note"].is_string());
+    ask(&mut s, "update_checklist_item", json!({ "item": 1, "done": true })).unwrap();
+    ask(&mut s, "update_checklist_item", json!({ "item": 2, "text": "second" })).unwrap();
+    assert!(ask(&mut s, "update_checklist_item", json!({ "item": 9, "done": true })).is_err());
+    assert_eq!(ask(&mut s, "read_document", json!({})).unwrap()["checklist"]["done"], 1);
+    assert_eq!(s.editor().text(), "plan", "it is not part of the text");
+
+    let plain = folder.join("a.md");
+    assert!(ask(&mut s, "save_document", json!({ "path": plain })).is_err());
+    let package = folder.join("a.mdp");
+    ask(&mut s, "save_document", json!({ "path": package })).unwrap();
+    assert!(!s.tab().is_dirty());
+
+    let mut again = shell("");
+    again.open(&package).unwrap();
+    let read = ask(&mut again, "read_checklist", json!({})).unwrap();
+    assert_eq!(read["items"][0]["done"], true);
+    assert_eq!(read["items"][1]["text"], "second");
+    assert_eq!(read["items"][1]["added_by"], "Claude");
+    ask(&mut again, "update_checklist_item", json!({ "item": 1, "remove": true })).unwrap();
+    ask(&mut again, "update_checklist_item", json!({ "item": 2, "remove": true })).unwrap();
+    assert!(again.tab().is_dirty());
+    ask(&mut again, "save_document", json!({})).unwrap();
+    let mut last = shell("");
+    last.open(&package).unwrap();
+    assert!(last.tab().checklist.items.is_empty());
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn the_checklist_is_worked_with_the_mouse_and_keys() {
+    use markdown::shell::{Half, Target};
+    use winit::keyboard::{Key, ModifiersState, NamedKey};
+
+    let mut s = shell("page");
+    let mut painter = Painter::new(1000, 700);
+    let mut click = |s: &mut Shell, target| {
+        s.draw(&mut painter);
+        let places = (0..700).step_by(2).flat_map(|y| (0..1000).step_by(2).map(move |x| (x, y)));
+        let (x, y) = places
+            .map(|(x, y)| (x as f32, y as f32))
+            .find(|&(x, y)| s.target(x, y) == Some(target))
+            .unwrap_or_else(|| panic!("{target:?} is not on screen"));
+        s.mouse_moved(x, y);
+        s.mouse_down(false);
+        s.mouse_up();
+    };
+    let press = |s: &mut Shell, key: NamedKey| {
+        s.key(&Key::Named(key), None, ModifiersState::empty());
+    };
+    let kind = |s: &mut Shell, words: &str| {
+        for c in words.chars() {
+            let c = c.to_string();
+            s.key(&Key::Character(c.as_str().into()), Some(&c), ModifiersState::empty());
+        }
+    };
+    // Both buttons are there with the panel shut.
+    click(&mut s, Target::Tool(Command::Checklist));
+    click(&mut s, Target::ItemField);
+    kind(&mut s, "milk");
+    press(&mut s, NamedKey::Enter);
+    kind(&mut s, "eggs");
+    press(&mut s, NamedKey::Enter);
+    assert_eq!(s.tab().checklist.progress(), (0, 2));
+    click(&mut s, Target::TickItem(1));
+    assert_eq!(s.tab().checklist.progress(), (1, 2));
+    // A change is kept by clicking away.
+    click(&mut s, Target::EditItem(2));
+    kind(&mut s, "bread");
+    click(&mut s, Target::Side(Half::Comments));
+    assert_eq!(s.tab().checklist.items[1].text, "bread");
+    click(&mut s, Target::Tool(Command::Checklist));
+    click(&mut s, Target::EditItem(2));
+    press(&mut s, NamedKey::Escape);
+    click(&mut s, Target::RemoveItem(2));
+    assert_eq!(s.tab().checklist.items.len(), 1);
+    click(&mut s, Target::PutItemBack);
+    assert_eq!(s.tab().checklist.items[1].text, "bread");
+    assert_eq!(s.editor().text(), "page", "nothing typed reached the page");
+    click(&mut s, Target::Tool(Command::Checklist));
+    s.draw(&mut Painter::new(1000, 700));
+}
+
+#[test]
+fn the_panel_boxes_and_crosses_can_be_reached() {
+    use markdown::shell::Target;
+
+    let mut s = shell("page");
+    let mut painter = Painter::new(1000, 700);
+    s.run(Command::Checklist);
+    ask(&mut s, "add_checklist_items", json!({ "items": ["one"] })).unwrap();
+    let mut find = |s: &mut Shell, target| {
+        s.draw(&mut painter);
+        let places = (0..700).step_by(2).flat_map(|y| (0..1000).step_by(2).map(move |x| (x, y)));
+        places.map(|(x, y)| (x as f32, y as f32)).find(|&(x, y)| s.target(x, y) == Some(target))
+    };
+    // Slide from the words to the right edge, as a hand does.
+    let (x, y) = find(&mut s, Target::EditItem(1)).unwrap();
+    let mut reached = false;
+    for step in (x as u32..1000).step_by(3) {
+        s.mouse_moved(step as f32, y + 8.0);
+        s.draw(&mut Painter::new(1000, 700));
+        reached |= s.target(step as f32, y + 8.0) == Some(Target::RemoveItem(1));
+    }
+    assert!(reached);
+
+    let (x, y) = find(&mut s, Target::ItemField).unwrap();
+    s.mouse_moved(x + 4.0, y + 4.0);
+    assert!(s.over_text());
+    s.mouse_down(false);
+    s.mouse_up();
+    s.insert("two");
+    let (x, y) = find(&mut s, Target::SendItem).unwrap();
+    s.mouse_moved(x, y);
+    s.mouse_down(false);
+    s.mouse_up();
+    assert_eq!(s.tab().checklist.items[1].text, "two");
+
+    s.editor().select(0, 4);
+    s.run(Command::AddComment);
+    let (x, y) = find(&mut s, Target::CommentField).unwrap();
+    s.mouse_moved(x + 4.0, y + 4.0);
+    assert!(s.over_text() && !s.over_control());
+    s.insert("why");
+    let (x, y) = find(&mut s, Target::PostComment).unwrap();
+    s.mouse_moved(x, y);
+    s.mouse_down(false);
+    s.mouse_up();
+    assert_eq!(s.tab().comments.threads.len(), 1);
 }

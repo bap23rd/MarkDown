@@ -1,5 +1,6 @@
 //! Opening and saving without surprises.
 
+use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,6 +17,8 @@ pub struct File {
     byte_order_mark: bool,
     /// Set for a `.mdp`: where it is unpacked.
     package: Option<Arc<Package>>,
+    /// The file's contents as last read or written here.
+    seen: Option<u64>,
 }
 
 const BOM: &str = "\u{FEFF}";
@@ -23,6 +26,7 @@ const BOM: &str = "\u{FEFF}";
 impl File {
     pub fn open(path: &Path) -> io::Result<(Self, String)> {
         let mut bytes = std::fs::read(path)?;
+        let seen = Some(fingerprint(&bytes));
         let package = if package::is_package(path) {
             let package = Package::new()?;
             bytes = package.unpack(&bytes)?;
@@ -41,7 +45,7 @@ impl File {
         let breaks = text.matches('\n').count();
         let windows_lines = breaks > 0 && breaks == text.matches("\r\n").count();
         let text = if windows_lines { text.replace("\r\n", "\n") } else { text };
-        Ok((Self { path: Some(path.to_owned()), windows_lines, byte_order_mark, package }, text))
+        Ok((Self { path: Some(path.to_owned()), windows_lines, byte_order_mark, package, seen }, text))
     }
 
     /// Where the document's pictures are. `holding` is for one with no file.
@@ -73,7 +77,7 @@ impl File {
             (true, Some(package)) => Some(package.clone()),
             (true, None) => Some(Arc::new(Package::new()?)),
         };
-        Ok(Self { path: Some(path.to_owned()), package, ..self.clone() })
+        Ok(Self { path: Some(path.to_owned()), package, seen: None, ..self.clone() })
     }
 
     /// The text as it is written: line endings and byte order mark restored.
@@ -90,20 +94,36 @@ impl File {
         out.into_bytes()
     }
 
+    /// Has something else written to the file since it was read or saved here?
+    /// Compared by contents, as sync tools touch files without changing them.
+    /// One that has gone is no loss to write again.
+    pub fn changed_on_disk(&self) -> bool {
+        let (Some(path), Some(seen)) = (&self.path, self.seen) else { return false };
+        std::fs::read(path).is_ok_and(|now| fingerprint(&now) != seen)
+    }
+
     /// Write `text` to this file's path.
-    pub fn save(&self, text: &str) -> io::Result<()> {
+    pub fn save(&mut self, text: &str) -> io::Result<()> {
         let path = self.path.as_deref().ok_or_else(|| io::Error::other("no file chosen"))?;
         let mut bytes = self.encode(text);
         if let Some(package) = &self.package {
             bytes = package.pack(&bytes)?;
         }
-        write(path, &bytes)
+        write(path, &bytes)?;
+        self.seen = Some(fingerprint(&bytes));
+        Ok(())
     }
 
     pub fn name(&self) -> String {
         let name = self.path.as_ref().and_then(|p| p.file_name());
         name.map_or("Untitled".into(), |n| n.to_string_lossy().into_owned())
     }
+}
+
+fn fingerprint(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hasher.write(bytes);
+    hasher.finish()
 }
 
 /// Write to a temporary file first, so a crash or full disk cannot destroy the

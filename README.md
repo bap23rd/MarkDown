@@ -21,7 +21,7 @@ Build the fastest version, at `target/release/markdown.exe`:
 cargo build --release
 ```
 
-Build the installer, at `dist/MarkDown-Setup-0.4.0.exe`:
+Build the installer, at `dist/MarkDown-Setup-0.5.1.exe`:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File release.ps1
@@ -58,6 +58,14 @@ the `.mdp` file, so a plain `.md` file is offered a `.mdp` when you save.
 Comments carry your Windows user name, or the `name=` line in
 `%APPDATA%\MarkDown\settings.txt`.
 
+## Comments and the checklist
+
+The **Comments** and **Checklist** buttons at the right of the tab bar open the
+panel beside the page (Ctrl+Shift+C, Ctrl+Shift+P). The checklist is for things
+to do about a document, kept apart from its text: type and press Enter to add,
+click an item to reword it, and tick it when done. Both are saved only in
+`.mdp` files.
+
 ## Agents
 
 An agent such as Claude Code can read, edit and comment on the documents you
@@ -88,6 +96,9 @@ the text as a small tag, listed in [the plan](Resources/Plan.md#extended-tags).
 
 Save as `.mdp` to keep the text and its pictures together in one file.
 
+If something else has changed a file since you opened it, saving asks before
+replacing it.
+
 Pictures at web addresses are downloaded and shown, without cookies or sign-in.
 Untick View > Internet Access to stop that.
 
@@ -111,6 +122,7 @@ next to it.
 | Ctrl+/ | Switch between Live and Source |
 | Ctrl+\\, F6 | Split view, switch halves |
 | Ctrl+Shift+E | Outline |
+| Ctrl+Shift+C, Ctrl+Shift+P | Comments, checklist |
 | Ctrl+Shift+L | Dark mode |
 | Alt+F, Alt+E, Alt+O, Alt+V | Open a menu |
 | Ctrl+B, Ctrl+I, Ctrl+U | Bold, italic, underline |

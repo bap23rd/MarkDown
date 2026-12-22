@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use parley::{Affinity, Cursor, Layout, Selection};
 
-use super::{Focus, Outcome, Shell, TEXT, Tab, Target};
+use super::{Focus, Half, Outcome, Shell, TEXT, Tab, Target};
 use crate::comments::{self, Comment, Thread};
 use crate::editor::Mark;
 use crate::field::Field;
@@ -25,6 +25,7 @@ pub(super) struct Draft {
 #[derive(Default)]
 pub(super) struct Panel {
     pub open: bool,
+    pub side: Half,
     draft: Option<Draft>,
     /// The thread being looked at.
     active: Option<u32>,
@@ -65,7 +66,7 @@ struct Card {
 impl Tab {
     /// Is there work that saving would keep?
     pub fn is_dirty(&self) -> bool {
-        self.editor.doc.is_dirty() || self.comments.unsaved
+        self.editor.doc.is_dirty() || self.comments.unsaved || self.checklist.unsaved
     }
 
     /// The marks in the text, read again only when it changes.
@@ -86,6 +87,11 @@ impl Shell {
         tab.comments.threads.iter().any(|t| ids.contains(&t.id))
     }
 
+    /// Would saving as plain Markdown leave comments or a checklist behind?
+    pub fn has_extras(&mut self) -> bool {
+        !self.tab().checklist.items.is_empty() || self.has_comments()
+    }
+
     /// Start writing a comment about the selection or the word at the cursor.
     pub(super) fn add_comment(&mut self) {
         let Some(range) = self.editor().commentable() else { return };
@@ -94,6 +100,7 @@ impl Shell {
         self.panel.draft = Some(Draft { tab: self.active, range, revision });
         self.panel.field = Field::default();
         (self.panel.scroll, self.panel.active) = (0.0, None);
+        self.show_side(Half::Comments);
         self.open_panel(true);
         self.focus = Focus::Comment;
     }
@@ -101,8 +108,9 @@ impl Shell {
     pub(super) fn open_panel(&mut self, open: bool) {
         self.panel.open = open;
         if !open {
+            self.finish_item();
             self.panel.draft = None;
-            if self.focus == Focus::Comment {
+            if matches!(self.focus, Focus::Comment | Focus::Checklist) {
                 self.focus = Focus::Page;
             }
         }
@@ -280,7 +288,8 @@ impl Shell {
         (cards, resolved)
     }
 
-    pub(super) fn draw_comments(&mut self, painter: &mut Painter) {
+    /// The panel beside the page: comments or the checklist.
+    pub(super) fn draw_side(&mut self, painter: &mut Painter) {
         self.panel.typed = None;
         if !self.panel.open {
             return;
@@ -293,10 +302,29 @@ impl Shell {
         painter.fill(Rect { w: self.px(1.0), ..area }, theme.border);
         self.hot.push((area, Target::Comments));
 
-        let (cards, resolved) = self.cards();
         let pad = self.px(10.0);
         let head = Rect { h: self.px(34.0), ..area };
-        self.label(painter, "Comments", area.x + pad, head, false);
+        let mut at = area.x + self.px(4.0);
+        for (words, side) in [("Comments", Half::Comments), ("Checklist", Half::Checklist)] {
+            let on = self.panel.side == side;
+            let color = if on { theme.text } else { theme.muted };
+            let label = self.ui.label(words, TEXT, color);
+            let w = (label.width() + self.px(16.0)).round();
+            let tab = Rect { x: at, y: head.y + self.px(5.0), w, h: self.px(24.0) };
+            self.button(painter, tab, Target::Side(side), false);
+            let y = head.y + (head.h - label.height()) / 2.0;
+            painter.text(&label, at + self.px(8.0), y.round(), color);
+            if on {
+                let under = Rect {
+                    x: at + self.px(8.0),
+                    y: head.y + head.h - self.px(3.0),
+                    w: w - self.px(16.0),
+                    h: self.px(2.0),
+                };
+                painter.fill(under, theme.link);
+            }
+            at += w + self.px(2.0);
+        }
         let close = Rect {
             x: area.x + area.w - self.px(30.0),
             y: area.y + self.px(6.0),
@@ -306,6 +334,11 @@ impl Shell {
         self.button(painter, close, Target::CloseComments, false);
         let (cx, cy, r) = (close.x + close.w / 2.0, close.y + close.h / 2.0, self.px(4.0));
         super::cross(painter, cx, cy, r, self.ui.scale, theme);
+        let mut list = Rect { y: head.y + head.h, h: (area.h - head.h).max(0.0), ..area };
+        if self.panel.side == Half::Checklist {
+            return self.draw_checklist(painter, list);
+        }
+        let (cards, resolved) = self.cards();
         if resolved > 0 {
             let words = if self.panel.show_resolved {
                 "Hide resolved".to_owned()
@@ -314,14 +347,16 @@ impl Shell {
             };
             let width = self.ui.label(&words, SMALL, theme.link).width();
             let at = Rect {
-                x: close.x - width - self.px(14.0),
+                x: area.x + area.w - width - self.px(16.0),
+                y: list.y + self.px(2.0),
                 w: width + self.px(8.0),
-                ..close
+                h: self.px(20.0),
             };
             self.text_button(painter, &words, at, Target::ShowResolved);
+            let row = self.px(24.0);
+            (list.y, list.h) = (list.y + row, (list.h - row).max(0.0));
         }
 
-        let list = Rect { y: head.y + head.h, h: (area.h - head.h).max(0.0), ..area };
         if cards.is_empty() {
             let hint = "Select some text and press Ctrl+M.";
             let layout = self.ui.paragraph(hint, TEXT, theme.muted, area.w - 2.0 * pad);
@@ -351,7 +386,7 @@ impl Shell {
         if wanted != self.panel.scroll.round() {
             self.panel.scroll = wanted;
             // Drawn in the wrong place; do it again.
-            self.draw_comments(painter);
+            self.draw_side(painter);
         } else {
             self.panel.scroll = wanted;
         }
@@ -476,9 +511,16 @@ impl Shell {
                 None => actions.push(("Cancel", Target::CancelComment)),
             }
             for (words, target) in actions {
-                let width = self.ui.label(words, SMALL, theme.link).width() + self.px(12.0);
+                let send = target == Target::PostComment;
+                let width = match send {
+                    true => self.send_width(words),
+                    false => self.ui.label(words, SMALL, theme.link).width() + self.px(12.0),
+                };
                 let place = Rect { x: at, y, w: width, h: self.px(22.0) };
-                self.text_button(painter, words, place, target);
+                match send {
+                    true => self.send_button(painter, words, place, target),
+                    false => self.text_button(painter, words, place, target),
+                }
                 // The part scrolled away cannot be clicked.
                 if let Some((area, _)) = self.hot.last_mut() {
                     *area = shown(*area, list);
@@ -489,7 +531,7 @@ impl Shell {
         h
     }
 
-    fn text_button(&mut self, painter: &mut Painter, words: &str, area: Rect, target: Target) {
+    pub(super) fn text_button(&mut self, painter: &mut Painter, words: &str, area: Rect, target: Target) {
         let theme = self.ui.theme;
         self.button(painter, area, target, false);
         let label = self.ui.label(words, SMALL, theme.link);
@@ -500,7 +542,7 @@ impl Shell {
 }
 
 /// The part of `area` inside `list`.
-fn shown(area: Rect, list: Rect) -> Rect {
+pub(super) fn shown(area: Rect, list: Rect) -> Rect {
     let top = area.y.max(list.y);
     let bottom = (area.y + area.h).min(list.y + list.h);
     Rect { y: top, h: (bottom - top).max(0.0), ..area }

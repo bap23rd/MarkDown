@@ -9,7 +9,7 @@ fn saving_without_editing_changes_nothing() {
     let samples = ["", "a", "a\n", "a\r\nb\r\n", "a\r\nb\n", "\u{FEFF}a\r\n", "\r", "é\n\n\n", "a\rb\r\n"];
     for sample in samples {
         std::fs::write(&path, sample).unwrap();
-        let (file, text) = File::open(&path).unwrap();
+        let (mut file, text) = File::open(&path).unwrap();
         file.save(&text).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), sample.as_bytes(), "{sample:?}");
     }

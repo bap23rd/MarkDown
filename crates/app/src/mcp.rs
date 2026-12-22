@@ -124,6 +124,47 @@ fn tools() -> Value {
             &[],
         ),
         tool(
+            "new_document",
+            "Open a new, unsaved document to draft in. The user stays on the one they were \
+             reading; use the number returned.",
+            json!({ "text": words("Markdown to start it with.") }),
+            &[],
+        ),
+        tool(
+            "close_document",
+            "Close a draft made with new_document, once its content is where it belongs. \
+             Refused if the user has touched it.",
+            json!({ "document": document }),
+            &["document"],
+        ),
+        tool(
+            "read_checklist",
+            "The checklist beside a document: things to do, shared with the user.",
+            json!({ "document": document }),
+            &[],
+        ),
+        tool(
+            "add_checklist_items",
+            "Add to a document's checklist. It is not part of the text.",
+            json!({
+                "document": document,
+                "items": { "type": "array", "items": { "type": "string" } },
+            }),
+            &["items"],
+        ),
+        tool(
+            "update_checklist_item",
+            "Tick, reword or remove a checklist item.",
+            json!({
+                "document": document,
+                "item": { "type": "integer", "description": "Its number." },
+                "done": { "type": "boolean", "description": "False unticks it." },
+                "text": words("New wording."),
+                "remove": { "type": "boolean" },
+            }),
+            &["item"],
+        ),
+        tool(
             "list_comments",
             "The comment threads of a document.",
             json!({ "document": document }),

@@ -4,6 +4,7 @@
 //! system (dialogs, the clipboard) is handed back as a [`Command`].
 
 mod agent;
+mod checklist;
 mod comments;
 mod connect;
 mod icons;
@@ -24,6 +25,7 @@ use markdown_core::parse::Side;
 use markdown_core::tags;
 
 use crate::assets::{self, Home};
+use crate::checklist::Checklist;
 use crate::comments::{self as threads, Comments};
 use crate::connect::{Agent, Places};
 use crate::editor::{
@@ -39,6 +41,7 @@ use crate::settings::Settings;
 use crate::theme::{self, Color, Theme};
 
 pub use agent::AGENT;
+pub use checklist::Half;
 pub use panes::View;
 pub use popups::Custom;
 
@@ -91,6 +94,8 @@ pub enum Command {
     AddComment,
     /// Show or hide the panel of comments.
     Comments,
+    /// Show or hide the checklist.
+    Checklist,
     /// Let agents on this computer work with the open documents, or stop.
     Agents,
     /// Allow or stop loading pictures from the web.
@@ -151,6 +156,15 @@ pub enum Target {
     DeleteThread(u32),
     ShowResolved,
     CloseComments,
+    /// Turn the side panel to its other half.
+    Side(Half),
+    TickItem(u32),
+    EditItem(u32),
+    RemoveItem(u32),
+    PutItemBack,
+    ItemField,
+    /// The button that sends what is in the box.
+    SendItem,
     EnableMcp(Agent),
     InstallSkill(Agent),
     /// Save the skill, from an agent's row or from the foot of the box.
@@ -184,6 +198,7 @@ enum Focus {
     Replace,
     Popup,
     Comment,
+    Checklist,
 }
 
 enum Item {
@@ -207,6 +222,10 @@ pub struct Tab {
     words: (u64, usize),
     outline: Outline,
     pub comments: Comments,
+    pub checklist: Checklist,
+    /// Set for a tab an agent made to draft in: the revision it left, so
+    /// that anyone else's change shows.
+    draft: Option<u64>,
     /// The marks in the text, and the revision they were read from.
     marks: (Option<u64>, Vec<Mark>),
 }
@@ -253,6 +272,7 @@ pub struct Shell {
     /// Where in the scroll bar's thumb it was grabbed.
     scroll_grab: Option<f32>,
     panel: comments::Panel,
+    list: checklist::List,
     connect: Option<connect::Connect>,
     /// Where agents keep their settings; `None` in most tests.
     pub agent_places: Option<Places>,
@@ -292,6 +312,7 @@ impl Shell {
             last_click: None,
             scroll_grab: None,
             panel: comments::Panel::default(),
+            list: checklist::List::default(),
             connect: None,
             agent_places: None,
             picture: None,
@@ -329,6 +350,8 @@ impl Shell {
             words: (u64::MAX, 0),
             outline: Outline::default(),
             comments: Comments::default(),
+            checklist: Checklist::default(),
+            draft: None,
             marks: (None, vec![]),
         };
         // An untouched blank tab is only a placeholder.
@@ -361,9 +384,13 @@ impl Shell {
                     let tab = self.tab();
                     let marked = tab.editor.comment_ids();
                     tab.comments = Comments::load(&folder, &marked);
+                    tab.checklist = Checklist::load(&folder);
                     // Comments waiting to be read are worth showing.
                     let waiting = tab.comments.threads.iter();
-                    if waiting.filter(|t| marked.contains(&t.id)).any(|t| !t.resolved) {
+                    let commented = waiting.filter(|t| marked.contains(&t.id)).any(|t| !t.resolved);
+                    let (done, total) = self.tab().checklist.progress();
+                    if commented || done < total {
+                        self.show_side(if commented { Half::Comments } else { Half::Checklist });
                         self.open_panel(true);
                     }
                 }
@@ -376,6 +403,13 @@ impl Shell {
                 Err(error)
             }
         }
+    }
+
+    /// Would saving to `path` wipe out what something else wrote there since
+    /// the active document was opened or saved?
+    pub fn overwrites_changes(&mut self, path: &Path) -> bool {
+        let file = &self.tab().file;
+        file.path.as_deref().is_some_and(|own| same_path(own, path)) && file.changed_on_disk()
     }
 
     /// Write the active document to `path`, which becomes its file.
@@ -399,7 +433,11 @@ impl Shell {
         }
         let marked = tab.editor.comment_ids();
         let written = match file.package_folder() {
-            Some(folder) => tab.comments.write(folder, &marked).map(|()| None),
+            Some(folder) => tab
+                .comments
+                .write(folder, &marked)
+                .and_then(|()| tab.checklist.write(folder))
+                .map(|()| None),
             // Plain Markdown has nowhere to keep them, so their marks go too.
             None => Ok(Some(threads::strip(tab.editor.text(), |id| !tab.comments.has(id)))),
         };
@@ -412,6 +450,7 @@ impl Shell {
         }
         tab.editor.doc.mark_saved();
         tab.comments.unsaved = false;
+        tab.checklist.unsaved = false;
         tab.file = file;
         if moves {
             let folder = tab.file.folder().map(Path::to_owned);
@@ -571,7 +610,8 @@ impl Shell {
             }
             Command::EditLink => self.edit_link(),
             Command::AddComment => self.add_comment(),
-            Command::Comments => self.open_panel(!self.panel.open),
+            Command::Comments => self.toggle_side(Half::Comments),
+            Command::Checklist => self.toggle_side(Half::Checklist),
             Command::Agents => {
                 self.settings.agents = !self.settings.agents;
                 self.settings.save();
@@ -680,6 +720,7 @@ impl Shell {
             ("k", false) => Command::Format(Format::Link),
             ("m", false) => Command::AddComment,
             ("c", true) => Command::Comments,
+            ("p", true) => Command::Checklist,
             ("t", false) => Command::Format(Format::Table),
             ("f", false) => Command::Find,
             ("h", false) => Command::Replace,
@@ -809,7 +850,18 @@ impl Shell {
                     toggle("Toolbar", "", Command::Toolbar, self.settings.toolbar),
                     toggle("Outline", "Ctrl+Shift+E", Command::Outline, self.settings.outline),
                     toggle("Dark Mode", "Ctrl+Shift+L", Command::Dark, self.settings.dark),
-                    toggle("Comments", "Ctrl+Shift+C", Command::Comments, self.panel.open),
+                    toggle(
+                        "Comments",
+                        "Ctrl+Shift+C",
+                        Command::Comments,
+                        self.panel.open && self.panel.side == Half::Comments,
+                    ),
+                    toggle(
+                        "Checklist",
+                        "Ctrl+Shift+P",
+                        Command::Checklist,
+                        self.panel.open && self.panel.side == Half::Checklist,
+                    ),
                     toggle("Allow Agents", "", Command::Agents, self.settings.agents),
                     entry("Connect an Agent…", "", Command::ConnectAgents),
                     toggle("Internet Access", "", Command::Internet, self.settings.online),
@@ -872,9 +924,12 @@ impl Shell {
         if self.focus == Focus::Comment {
             return Some(&mut self.panel.field);
         }
+        if self.focus == Focus::Checklist {
+            return Some(&mut self.list.field);
+        }
         let find = self.find.as_mut()?;
         match self.focus {
-            Focus::Page | Focus::Popup | Focus::Comment => None,
+            Focus::Page | Focus::Popup | Focus::Comment | Focus::Checklist => None,
             Focus::Find => Some(&mut find.query),
             Focus::Replace => Some(&mut find.replacement),
         }
@@ -1016,6 +1071,19 @@ impl Shell {
                 }
                 Key::Named(NamedKey::Escape) => {
                     self.close_popup(false);
+                    return Outcome::Done;
+                }
+                _ => {}
+            }
+        }
+        if self.focus == Focus::Checklist {
+            match key {
+                Key::Named(NamedKey::Enter) => {
+                    self.enter_item();
+                    return Outcome::Done;
+                }
+                Key::Named(NamedKey::Escape) => {
+                    self.cancel_item();
                     return Outcome::Done;
                 }
                 _ => {}
@@ -1269,6 +1337,7 @@ impl Shell {
                         | Target::ReplaceField
                         | Target::PopupField
                         | Target::CommentField
+                        | Target::ItemField
                 )
             }
             None => {
@@ -1330,6 +1399,13 @@ impl Shell {
             Target::DeleteThread(id) => self.delete_thread(id),
             Target::ShowResolved => self.toggle_resolved(),
             Target::CloseComments => self.open_panel(false),
+            Target::Side(side) => self.show_side(side),
+            Target::TickItem(id) => self.tick_item(id),
+            Target::EditItem(id) => self.edit_item(id),
+            Target::RemoveItem(id) => self.remove_item(id),
+            Target::PutItemBack => self.put_item_back(),
+            Target::ItemField => self.click_item_field(self.mouse.0, self.mouse.1),
+            Target::SendItem => self.enter_item(),
             Target::EnableMcp(agent) => self.enable_mcp(agent),
             Target::InstallSkill(agent) => self.install_skill(agent),
             Target::SaveSkill(_) => return self.run(Command::SaveSkill),
@@ -1499,8 +1575,17 @@ impl Shell {
                 | Target::PostComment
                 | Target::CancelComment
                 | Target::Resolve(_)
-                | Target::DeleteThread(_),
-            ) => self.panel.scroll = (self.panel.scroll + amount).max(0.0),
+                | Target::DeleteThread(_)
+                | Target::TickItem(_)
+                | Target::EditItem(_)
+                | Target::RemoveItem(_)
+                | Target::PutItemBack
+                | Target::ItemField
+                | Target::SendItem,
+            ) => match self.panel.side {
+                Half::Comments => self.panel.scroll = (self.panel.scroll + amount).max(0.0),
+                Half::Checklist => self.list.scroll = (self.list.scroll + amount).max(0.0),
+            },
             Some(Target::Heading(_) | Target::Outline) => {
                 let outline = &mut self.tab().outline;
                 outline.scroll += amount; // Limited when drawn.
@@ -1573,7 +1658,7 @@ impl Shell {
         self.draw_selected_picture(painter);
         self.draw_picture_controls(painter);
         self.draw_outline(painter, self.document_area());
-        self.draw_comments(painter);
+        self.draw_side(painter);
         self.draw_toolbar(painter);
         self.draw_tabs(painter);
         self.draw_find(painter);
@@ -1734,7 +1819,8 @@ impl Shell {
         painter.fill(Rect { y: bar.y + bar.h - self.px(1.0), h: self.px(1.0), ..bar }, theme.border);
         self.hot.push((bar, Target::Nothing));
 
-        let room = bar.w - self.px(6.0) - self.px(34.0);
+        let buttons = self.draw_side_buttons(painter, bar);
+        let room = (bar.w - self.px(6.0) - self.px(34.0) - buttons).max(self.px(90.0));
         let count = self.tabs.len() as f32;
         let width = (room / count).clamp(self.px(90.0), self.px(200.0)).floor();
         // When they do not all fit, scroll to keep the active one in view.
@@ -1870,7 +1956,7 @@ impl Shell {
     fn draw_field(&mut self, painter: &mut Painter, field: &Field, area: Rect, hint: &str, target: Target) {
         let theme = self.ui.theme;
         let focused = match self.focus {
-            Focus::Page | Focus::Comment => false,
+            Focus::Page | Focus::Comment | Focus::Checklist => false,
             Focus::Popup => target == Target::PopupField,
             Focus::Find => target == Target::FindField,
             Focus::Replace => target == Target::ReplaceField,

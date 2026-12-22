@@ -587,9 +587,33 @@ impl Main {
             modal(&self.window, || dialog.save_file())
         });
         let Some(mut path) = target else { return false };
-        if !package::is_package(&path) && self.shell.has_comments() {
+        if !package::is_package(&path) && self.shell.has_extras() {
             let Some(chosen) = self.keep_comments(path) else { return false };
             path = chosen;
+        }
+        if self.shell.overwrites_changes(&path) {
+            let (replace, copy) = ("Replace".to_owned(), "Save a Copy…".to_owned());
+            let text = format!(
+                "{} was changed outside MarkDown since you opened it. Replacing it loses those \
+                 changes.",
+                self.shell.tab().file.name()
+            );
+            let dialog = MessageDialog::new()
+                .set_parent(&self.window)
+                .set_level(MessageLevel::Warning)
+                .set_title("MarkDown")
+                .set_description(text)
+                .set_buttons(MessageButtons::YesNoCancelCustom(
+                    // First, so that Enter does no harm.
+                    copy.clone(),
+                    replace.clone(),
+                    "Cancel".into(),
+                ));
+            match modal(&self.window, || dialog.show()) {
+                MessageDialogResult::Custom(answer) if answer == replace => {}
+                MessageDialogResult::Custom(answer) if answer == copy => return self.save(true),
+                _ => return false,
+            }
         }
         match self.shell.save(path.clone()) {
             Ok(()) => true,
@@ -603,12 +627,12 @@ impl Main {
     /// Plain Markdown cannot hold comments: offer a package instead. `None`
     /// to not save at all.
     fn keep_comments(&mut self, path: PathBuf) -> Option<PathBuf> {
-        let (package, without) = ("Save as .mdp".to_owned(), "Save without comments".to_owned());
+        let (package, without) = ("Save as .mdp".to_owned(), "Save without them".to_owned());
         let dialog = MessageDialog::new()
             .set_parent(&self.window)
             .set_level(MessageLevel::Warning)
             .set_title("MarkDown")
-            .set_description("A plain Markdown file cannot keep comments. A .mdp file can.")
+            .set_description("A plain Markdown file cannot keep comments or a checklist. A .mdp file can.")
             .set_buttons(MessageButtons::YesNoCancelCustom(
                 package.clone(),
                 without.clone(),

@@ -1,6 +1,6 @@
 ---
 name: markdown-editor
-description: Read, write, format and comment on documents in the MarkDown editor through its `markdown` MCP server, and make full use of its .mdp format (colour, highlight, spacing, wrapped and resized images, folding blocks, comment threads). Use when the user mentions MarkDown (the app), a .mdp file, "the document I have open", or asks for review comments or replies in it.
+description: Read, write, format and comment on documents in the MarkDown editor through its `markdown` MCP server, and make full use of its .mdp format (colour, highlight, spacing, wrapped and resized images, folding blocks, comment threads, a shared checklist). Use when the user mentions MarkDown (the app), a .mdp file, "the document I have open", or asks for review comments or replies in it.
 ---
 
 # Working in MarkDown
@@ -16,7 +16,7 @@ show the change, and saving from the app would overwrite it.
 ## Tools
 
 `document` is the number from `list_documents`. Leave it out for the one in
-front. `comment` is the number of a thread.
+front. `comment` is the number of a thread, `item` of a checklist item.
 
 | Tool | Parameters (\* required) | What it does |
 |---|---|---|
@@ -29,8 +29,13 @@ front. `comment` is the number of a thread.
 | `reply_comment` | `comment`\*, `text`\*, `document` | Reply |
 | `resolve_comment` | `comment`\*, `resolved`, `document` | Resolve; `false` reopens |
 | `save_document` | `path`, `document` | Save |
+| `new_document` | `text` | Open an unsaved draft, without moving the user to it |
+| `close_document` | `document`\* | Close your own untouched draft |
+| `read_checklist` | `document` | Items: number, text, done, who added it |
+| `add_checklist_items` | `items`\* (list of text), `document` | Add to the checklist |
+| `update_checklist_item` | `item`\*, `done`, `text`, `remove`, `document` | Tick, reword or remove |
 
-There is no tool to create a tab, close one, or see the rendered page.
+There is no tool to see the rendered page.
 
 ## Start here
 
@@ -55,6 +60,41 @@ There is no tool to create a tab, close one, or see the rendered page.
 - Changes are left unsaved. The user can take yours back, without losing their
   own typing, with **Edit > Undo Agent's Change**.
 
+## Work as you go
+
+The user watches the document. For anything long, do not compose it all and
+then write once: add it a section at a time with `append` or small edits, so
+they can follow and redirect you early.
+
+**Drafting aside.** When the text is not ready for their document (trying
+alternatives, rewriting a section, assembling notes):
+
+1. `new_document`, and keep the number it returns. Pass it on every call; with
+   no `document`, tools act on the one the user is looking at.
+2. Build the draft up there.
+3. Move the result into their document with `edit_document`.
+4. `close_document` the draft, so it does not pile up or ask to be saved. If it
+   is refused, the user has touched it: leave it.
+
+Do not draft aside for a small change. If the user asked for a new document,
+use `new_document` and leave it open.
+
+## Checklist
+
+Each document has a checklist in the side panel, separate from its text, that
+you and the user both edit.
+
+- Read it when asked to "work through the list" or "check the plan", and before
+  adding to it.
+- For work with several steps, add the steps first, then tick each with
+  `done: true` as you finish it. It shows the user where you are.
+- Keep items short and concrete, one action each.
+- Do not remove or reword the user's items unless asked. Tick one only when it
+  is really done.
+- A task list *in* the document (`- [ ]`) is different: it is part of the text.
+  Use that when the user wants the list to be read as content.
+- Like comments, the checklist is only saved in `.mdp`.
+
 ## Saving
 
 Save only when the user asks.
@@ -65,10 +105,13 @@ Save only when the user asks.
   saved it. Missing folders are made.
 - `path` also saves a copy under a new name, and the document then belongs to
   that file. It never replaces a different file that already exists.
-- **Choose `.mdp` when** the document has comments or local pictures, or the
-  user wants one file to keep or send. Choose `.md` for repositories and other
+- **Choose `.mdp` when** the document has comments, a checklist or local
+  pictures, or the user wants one file to keep or send. Choose `.md` for repositories and other
   tools.
-- Comments cannot be saved into `.md`; you will be told to use `.mdp`.
+- Comments and checklists cannot be saved into `.md`; you will be told to use
+  `.mdp`.
+- If saving is refused because the file changed outside MarkDown, tell the user.
+  Do not work round it.
 
 ## Markdown that works
 
@@ -142,7 +185,7 @@ It starts folded. Write `<details open>` to start it open.
 ## The .mdp format
 
 A `.mdp` is a zip holding `document.md` (the source you edit), `assets/` (its
-pictures) and `comments.json` (threads). Never edit these by hand while it is
+pictures), `comments.json` (threads) and `checklist.json`. Never edit these by hand while it is
 open; use the tools. The user can turn any document into plain Markdown with
 **File > Export**: *Clean* drops the extended formatting and keeps the words,
 *Compatible* keeps what ordinary HTML shows.
