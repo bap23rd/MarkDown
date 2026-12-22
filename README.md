@@ -3,8 +3,8 @@
 A light, native Markdown editor for Windows. You edit the rendered page; the
 raw source is always one keystroke away and is never rewritten behind your back.
 
-This is a rebuild in progress. See [Resources/Plan.md](Resources/Plan.md) for
-the design and stages, and [Resources/TechStack.md](Resources/TechStack.md) for
+See [Resources/Plan.md](Resources/Plan.md) for the design and stages, and
+[Resources/TechStack.md](Resources/TechStack.md) for
 the libraries. The previous Tauri version is in `old/`.
 
 ## Run it
@@ -21,7 +21,7 @@ Build the fastest version, at `target/release/markdown.exe`:
 cargo build --release
 ```
 
-Build the installer, at `dist/MarkDown-Setup-0.5.1.exe`:
+Build the installer, at `dist/MarkDown-Setup-1.0.0.exe`:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File release.ps1
@@ -49,22 +49,21 @@ Live view never shows the characters that style the text; Source view does.
 Click the box above a block of code to name its language, and right-click for
 the ways to copy.
 
-## Comments
-
-Select some text and press Ctrl+M, or right-click and choose Comment. Reply,
-resolve and delete from the panel beside the page (Ctrl+Shift+C shows and
-hides it). The text only marks what a comment is about; the threads are kept in
-the `.mdp` file, so a plain `.md` file is offered a `.mdp` when you save.
-Comments carry your Windows user name, or the `name=` line in
-`%APPDATA%\MarkDown\settings.txt`.
-
 ## Comments and the checklist
 
 The **Comments** and **Checklist** buttons at the right of the tab bar open the
-panel beside the page (Ctrl+Shift+C, Ctrl+Shift+P). The checklist is for things
-to do about a document, kept apart from its text: type and press Enter to add,
-click an item to reword it, and tick it when done. Both are saved only in
-`.mdp` files.
+panel beside the page (Ctrl+Shift+C, Ctrl+Shift+P).
+
+To comment, select some text and press Ctrl+M, or right-click and choose
+Comment. Reply, resolve and delete from the panel. The text only marks what a
+comment is about; the threads are kept beside it. Comments carry your Windows
+user name, or the `name=` line in `%APPDATA%\MarkDown\settings.txt`.
+
+The checklist is for things to do about a document, kept apart from its text:
+add an item, click it to reword it, and tick it when done.
+
+Both are saved only in `.mdp` files, so a plain `.md` file is offered a
+`.mdp` when you save.
 
 ## Agents
 
