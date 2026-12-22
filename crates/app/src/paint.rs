@@ -253,6 +253,12 @@ impl Painter {
             let last = all.partition_point(|m| m.start < row.range.end);
             &all[first..last.max(first)]
         };
+        let commented: Vec<_> = editor
+            .commented
+            .iter()
+            .filter(|(m, _)| m.end > row.range.start && m.start < row.range.end)
+            .cloned()
+            .collect();
         let marker = row.marker.clone();
         let indent = left + layout.indent;
         let language = layout.language.clone();
@@ -272,7 +278,10 @@ impl Painter {
         let mut wanted = vec![];
         for text_box in &layout.boxes {
             let (x, y) = (left + text_box.x, top + text_box.y);
-            let bands = matches.iter().map(|m| (m, theme.found));
+            let marked = commented.iter().map(|(m, active)| {
+                (m, if *active { theme.comment_active } else { theme.comment })
+            });
+            let bands = marked.chain(matches.iter().map(|m| (m, theme.found)));
             for (range, color) in bands.chain([(&selection, theme.selection)]) {
                 let place = |p: usize| {
                     let (start, end) = (text_box.range.start, text_box.range.end);

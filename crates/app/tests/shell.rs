@@ -768,3 +768,122 @@ mod popups {
         assert_eq!(s.editor().text(), "a **b** c");
     }
 }
+
+mod comments {
+    use markdown::editor::Move;
+
+    use super::*;
+
+    /// A window on `text` with the words at `range` chosen.
+    fn chosen(text: &str, range: std::ops::Range<usize>) -> Window {
+        let mut w = Window::new();
+        w.shell.insert(text);
+        w.shell.editor().select(range.start, range.end);
+        w
+    }
+
+    fn comment(w: &mut Window, words: &str) {
+        w.ctrl("m");
+        w.type_text(words);
+        w.press(NamedKey::Enter);
+        w.shell.draw(&mut w.painter);
+    }
+
+    #[test]
+    fn commenting_marks_the_text_and_keeps_a_thread() {
+        let mut w = chosen("one two three", 4..7);
+        comment(&mut w, "why two?");
+        assert_eq!(w.text(), "one <cm id=1>two</cm> three");
+        let thread = &w.shell.tabs[0].comments.threads[0];
+        assert_eq!((thread.id, thread.comments[0].text.as_str()), (1, "why two?"));
+
+        w.click(Target::Card(1));
+        w.click(Target::CommentField);
+        w.type_text("because");
+        w.press(NamedKey::Enter);
+        assert_eq!(w.shell.tabs[0].comments.threads[0].comments.len(), 2);
+
+        w.click(Target::Resolve(1));
+        assert!(w.shell.tabs[0].comments.threads[0].resolved);
+    }
+
+    #[test]
+    fn giving_up_on_a_comment_changes_nothing() {
+        let mut w = chosen("one two", 4..7);
+        w.ctrl("m");
+        w.type_text("never mind");
+        w.press(NamedKey::Escape);
+        assert_eq!(w.text(), "one two");
+        assert!(w.shell.tabs[0].comments.threads.is_empty());
+    }
+
+    #[test]
+    fn a_comment_can_span_paragraphs_and_is_deleted_whole() {
+        let mut w = chosen("**one** two\n\nthree four", 0..18);
+        comment(&mut w, "both");
+        assert_eq!(w.text(), "<cm id=1>**one** two</cm>\n\n<cm id=1>three</cm> four");
+        w.click(Target::DeleteThread(1));
+        assert_eq!(w.text(), "**one** two\n\nthree four");
+        assert!(!w.shell.has_comments());
+        w.shell.editor().undo();
+        assert!(w.shell.has_comments());
+    }
+
+    #[test]
+    fn code_cannot_be_commented() {
+        let mut w = chosen("```\nlet x;\n```", 4..7);
+        w.ctrl("m");
+        w.type_text("z");
+        assert!(!w.text().contains("<cm"));
+    }
+
+    #[test]
+    fn cut_text_takes_its_comment_and_a_copy_does_not() {
+        let mut w = chosen("one two three", 4..7);
+        comment(&mut w, "note");
+        let all = w.text();
+        w.shell.editor().select(4, all.find(" three").unwrap());
+        let copied = w.shell.copied();
+        assert_eq!(copied, "two");
+        let end = w.text().len();
+        w.shell.editor().select(end, end);
+        w.shell.paste(&copied);
+        assert_eq!(w.text().matches("<cm").count(), 1);
+
+        let marked = w.text().find("<cm").unwrap();
+        let past = w.text().find("</cm>").unwrap() + "</cm>".len();
+        w.shell.editor().select(marked, past);
+        let cut = w.shell.copied();
+        w.shell.cut();
+        assert!(!w.shell.has_comments());
+        w.shell.editor().delete(Move::Left);
+        w.shell.paste(&cut);
+        assert!(w.shell.has_comments(), "{}", w.text());
+    }
+
+    #[test]
+    fn comments_are_kept_in_a_package_and_left_out_of_markdown() {
+        let folder = Folder::new("comments", &[]);
+        let mut w = chosen("one two three", 4..7);
+        comment(&mut w, "kept");
+        let package = folder.0.join("a.mdp");
+        w.shell.save(package.clone()).unwrap();
+        assert!(!w.shell.tab().is_dirty());
+
+        let mut again = Window::new();
+        again.shell.open(&package).unwrap();
+        again.shell.draw(&mut again.painter);
+        assert_eq!(again.text(), "one <cm id=1>two</cm> three");
+        assert_eq!(again.shell.tab().comments.threads[0].comments[0].text, "kept");
+        // A reply is unsaved work, though the text has not changed.
+        again.click(Target::Card(1));
+        again.click(Target::CommentField);
+        again.type_text("more");
+        again.press(NamedKey::Enter);
+        assert!(again.shell.tab().is_dirty());
+
+        let plain = folder.0.join("a.md");
+        again.shell.save(plain.clone()).unwrap();
+        assert_eq!(std::fs::read_to_string(&plain).unwrap(), "one two three");
+    }
+}

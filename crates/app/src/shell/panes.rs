@@ -120,7 +120,11 @@ impl Shell {
         let y = self.find_top() + find;
         let h = (self.height - y - self.px(super::STATUS_HEIGHT)).max(1.0);
         let x = if self.settings.outline { self.px(super::OUTLINE_WIDTH) } else { 0.0 };
-        Rect { x, y, w: self.width - x, h }
+        let comments = match self.panel.open {
+            true => self.px(super::comments::WIDTH).min(self.width * 0.45).round(),
+            false => 0.0,
+        };
+        Rect { x, y, w: (self.width - x - comments).max(1.0), h }
     }
 
     /// Where the pane being worked in is.

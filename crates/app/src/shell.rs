@@ -3,6 +3,7 @@
 //! Like the editor, this knows nothing about the window. Whatever needs the
 //! system (dialogs, the clipboard) is handed back as a [`Command`].
 
+mod comments;
 mod icons;
 mod panes;
 mod pictures;
@@ -20,8 +21,9 @@ use markdown_core::parse::Side;
 use markdown_core::tags;
 
 use crate::assets::{self, Home};
+use crate::comments::{self as threads, Comments};
 use crate::editor::{
-    COLOURS, Editor, Format, HIGHLIGHTS, Heading, LETTER_SPACINGS, LINE_SPACINGS, Move,
+    COLOURS, Editor, Format, HIGHLIGHTS, Heading, LETTER_SPACINGS, LINE_SPACINGS, Mark, Move,
 };
 use crate::field::Field;
 use crate::file::File;
@@ -80,6 +82,10 @@ pub enum Command {
     Format(Format),
     /// Choose a picture to add.
     Picture,
+    /// Write a comment about the selection.
+    AddComment,
+    /// Show or hide the panel of comments.
+    Comments,
     /// Save a plain Markdown copy.
     Export(Flavor),
     /// Copy as plain Markdown.
@@ -120,6 +126,16 @@ pub enum Target {
     FindField,
     ReplaceField,
     PopupField,
+    CommentField,
+    /// The panel of comments, between the cards.
+    Comments,
+    Card(u32),
+    PostComment,
+    CancelComment,
+    Resolve(u32),
+    DeleteThread(u32),
+    ShowResolved,
+    CloseComments,
     PreviousMatch,
     NextMatch,
     MatchCase,
@@ -146,6 +162,7 @@ enum Focus {
     Find,
     Replace,
     Popup,
+    Comment,
 }
 
 enum Item {
@@ -166,6 +183,9 @@ pub struct Tab {
     other: Option<panes::Other>,
     words: (u64, usize),
     outline: Outline,
+    pub comments: Comments,
+    /// The marks in the text, and the revision they were read from.
+    marks: (Option<u64>, Vec<Mark>),
 }
 
 #[derive(Default)]
@@ -209,6 +229,7 @@ pub struct Shell {
     last_click: Option<Instant>,
     /// Where in the scroll bar's thumb it was grabbed.
     scroll_grab: Option<f32>,
+    panel: comments::Panel,
     /// Where the picture with controls on it starts.
     picture: Option<usize>,
     resize: Option<pictures::Resize>,
@@ -244,6 +265,7 @@ impl Shell {
             clicks: 0,
             last_click: None,
             scroll_grab: None,
+            panel: comments::Panel::default(),
             picture: None,
             resize: None,
             popup: None,
@@ -275,10 +297,12 @@ impl Shell {
             other: None,
             words: (u64::MAX, 0),
             outline: Outline::default(),
+            comments: Comments::default(),
+            marks: (None, vec![]),
         };
         // An untouched blank tab is only a placeholder.
         let placeholder = self.tabs.get(self.active).is_some_and(|t| {
-            t.file.path.is_none() && t.editor.text().is_empty() && !t.editor.doc.is_dirty()
+            t.file.path.is_none() && t.editor.text().is_empty() && !t.is_dirty()
         });
         if placeholder && tab.file.path.is_some() {
             self.tabs[self.active] = tab;
@@ -300,7 +324,18 @@ impl Shell {
         }
         match File::open(&path) {
             Ok((file, text)) => {
+                let package = file.package_folder().map(Path::to_owned);
                 self.add_tab(text, file);
+                if let Some(folder) = package {
+                    let tab = self.tab();
+                    let marked = tab.editor.comment_ids();
+                    tab.comments = Comments::load(&folder, &marked);
+                    // Comments waiting to be read are worth showing.
+                    let waiting = tab.comments.threads.iter();
+                    if waiting.filter(|t| marked.contains(&t.id)).any(|t| !t.resolved) {
+                        self.open_panel(true);
+                    }
+                }
                 self.focus = Focus::Page;
                 self.settings.remember(&path);
                 Ok(())
@@ -330,13 +365,21 @@ impl Shell {
         if amended {
             tab.editor.amend(edits);
         }
-        if let Err(error) = file.save(tab.editor.text()) {
+        let marked = tab.editor.comment_ids();
+        let written = match file.package_folder() {
+            Some(folder) => tab.comments.write(folder, &marked).map(|()| None),
+            // Plain Markdown has nowhere to keep them, so their marks go too.
+            None => Ok(Some(threads::strip(tab.editor.text(), |id| !tab.comments.has(id)))),
+        };
+        let saved = written.and_then(|text| file.save(text.as_deref().unwrap_or(tab.editor.text())));
+        if let Err(error) = saved {
             if amended {
                 tab.editor.undo();
             }
             return Err(error);
         }
         tab.editor.doc.mark_saved();
+        tab.comments.unsaved = false;
         tab.file = file;
         if moves {
             let folder = tab.file.folder().map(Path::to_owned);
@@ -495,6 +538,8 @@ impl Shell {
                 }
             }
             Command::EditLink => self.edit_link(),
+            Command::AddComment => self.add_comment(),
+            Command::Comments => self.open_panel(!self.panel.open),
             Command::Custom(custom) => self.custom(custom),
             Command::Find => self.open_find(Focus::Find),
             Command::Replace => self.open_find(Focus::Replace),
@@ -577,6 +622,8 @@ impl Shell {
             ("q", true) => Command::Format(Format::Quote),
             ("k", true) => Command::Format(Format::CodeBlock),
             ("k", false) => Command::Format(Format::Link),
+            ("m", false) => Command::AddComment,
+            ("c", true) => Command::Comments,
             ("t", false) => Command::Format(Format::Table),
             ("f", false) => Command::Find,
             ("h", false) => Command::Replace,
@@ -668,6 +715,7 @@ impl Shell {
                     entry("Picture…", "", Command::Picture),
                     entry("Divider", "", Command::Format(Format::Divider)),
                     entry("Table", "Ctrl+T", Command::Format(Format::Table)),
+                    entry("Comment", "Ctrl+M", Command::AddComment),
                 ];
                 if on.contains(&Format::Row) {
                     items.push(entry("Add Row Below", "", Command::Format(Format::Row)));
@@ -684,6 +732,10 @@ impl Shell {
                     Item::Line,
                     entry("Paste", "Ctrl+V", Command::Paste),
                 ];
+                if self.tabs[self.active].editor.commentable().is_some() {
+                    items.push(Item::Line);
+                    items.push(entry("Comment", "Ctrl+M", Command::AddComment));
+                }
                 if self.tabs[self.active].editor.link_address().is_some() {
                     items.push(Item::Line);
                     items.push(entry("Edit Link…", "", Command::EditLink));
@@ -700,6 +752,7 @@ impl Shell {
                     toggle("Toolbar", "", Command::Toolbar, self.settings.toolbar),
                     toggle("Outline", "Ctrl+Shift+E", Command::Outline, self.settings.outline),
                     toggle("Dark Mode", "Ctrl+Shift+L", Command::Dark, self.settings.dark),
+                    toggle("Comments", "Ctrl+Shift+C", Command::Comments, self.panel.open),
                     Item::Line,
                     entry("Next Tab", "Ctrl+Tab", Command::NextTab),
                     entry("Previous Tab", "Ctrl+Shift+Tab", Command::PreviousTab),
@@ -756,9 +809,12 @@ impl Shell {
         if self.focus == Focus::Popup {
             return self.popup.as_mut().map(|p| &mut p.field);
         }
+        if self.focus == Focus::Comment {
+            return Some(&mut self.panel.field);
+        }
         let find = self.find.as_mut()?;
         match self.focus {
-            Focus::Page | Focus::Popup => None,
+            Focus::Page | Focus::Popup | Focus::Comment => None,
             Focus::Find => Some(&mut find.query),
             Focus::Replace => Some(&mut find.replacement),
         }
@@ -893,6 +949,23 @@ impl Shell {
                 }
                 Key::Named(NamedKey::Escape) => {
                     self.close_popup(false);
+                    return Outcome::Done;
+                }
+                _ => {}
+            }
+        }
+        if self.focus == Focus::Comment {
+            match key {
+                // With Shift, a new line.
+                Key::Named(NamedKey::Enter) => {
+                    match shift {
+                        true => self.panel.field.insert("\n"),
+                        false => self.post_comment(),
+                    }
+                    return Outcome::Done;
+                }
+                Key::Named(NamedKey::Escape) => {
+                    self.cancel_comment();
                     return Outcome::Done;
                 }
                 _ => {}
@@ -1052,10 +1125,18 @@ impl Shell {
         let own = self.copied.as_ref().filter(|(seen, _)| *seen == written);
         match self.focus {
             Focus::Page => {
-                let text = own.map_or(written.clone(), |(_, source)| source.clone());
+                let mut text = own.map_or(written.clone(), |(_, source)| source.clone());
+                // A comment moves with what is cut, but is not copied.
+                if text.contains("<cm") {
+                    let tab = &mut self.tabs[self.active];
+                    let marked = tab.editor.comment_ids();
+                    text = threads::strip(&text, |id| tab.comments.has(id) && !marked.contains(&id));
+                }
                 self.editor().paste(&text);
             }
-            _ => self.insert(text.lines().next().unwrap_or("")),
+            // Only comments run over several lines.
+            Focus::Comment => self.insert(&written),
+            _ => self.insert(written.lines().next().unwrap_or("")),
         }
     }
 
@@ -1115,7 +1196,13 @@ impl Shell {
         let (x, y) = self.mouse;
         match self.target(x, y) {
             Some(target) => {
-                matches!(target, Target::FindField | Target::ReplaceField | Target::PopupField)
+                matches!(
+                    target,
+                    Target::FindField
+                        | Target::ReplaceField
+                        | Target::PopupField
+                        | Target::CommentField
+                )
             }
             None => {
                 let bar = self.px(14.0);
@@ -1165,7 +1252,17 @@ impl Shell {
     fn press(&mut self, target: Target, x: f32) -> Outcome {
         match target {
             Target::Menu(which) => self.menu = Some(OpenMenu { which, item: None }),
-            Target::Item(_) | Target::Outline | Target::Nothing => return Outcome::Ignored,
+            Target::Item(_) | Target::Outline | Target::Nothing | Target::Comments => {
+                return Outcome::Ignored;
+            }
+            Target::CommentField => return self.click_comment_field(x, self.mouse.1),
+            Target::Card(id) => self.show_thread(id),
+            Target::PostComment => self.post_comment(),
+            Target::CancelComment => self.cancel_comment(),
+            Target::Resolve(id) => self.resolve_thread(id),
+            Target::DeleteThread(id) => self.delete_thread(id),
+            Target::ShowResolved => self.toggle_resolved(),
+            Target::CloseComments => self.open_panel(false),
             Target::Tool(command) => return self.run(command),
             Target::View(view) => self.set_view(view),
             Target::Heading(i) => {
@@ -1323,6 +1420,15 @@ impl Shell {
         (self.picture, self.link_tip) = (None, None);
         self.close_popup(false);
         match self.target(self.mouse.0, self.mouse.1) {
+            Some(
+                Target::Comments
+                | Target::Card(_)
+                | Target::CommentField
+                | Target::PostComment
+                | Target::CancelComment
+                | Target::Resolve(_)
+                | Target::DeleteThread(_),
+            ) => self.panel.scroll = (self.panel.scroll + amount).max(0.0),
             Some(Target::Heading(_) | Target::Outline) => {
                 let outline = &mut self.tab().outline;
                 outline.scroll += amount; // Limited when drawn.
@@ -1374,7 +1480,7 @@ impl Shell {
 
     pub fn title(&mut self) -> String {
         let tab = self.tab();
-        let dirty = if tab.editor.doc.is_dirty() { "• " } else { "" };
+        let dirty = if tab.is_dirty() { "• " } else { "" };
         format!("{dirty}{} - MarkDown", tab.file.name())
     }
 
@@ -1385,10 +1491,12 @@ impl Shell {
         self.hot.clear();
         let theme = self.ui.theme;
         painter.begin(theme.background);
+        self.follow_comments();
         self.draw_pages(painter);
         self.draw_selected_picture(painter);
         self.draw_picture_controls(painter);
         self.draw_outline(painter, self.document_area());
+        self.draw_comments(painter);
         self.draw_toolbar(painter);
         self.draw_tabs(painter);
         self.draw_find(painter);
@@ -1586,7 +1694,7 @@ impl Shell {
                 if over_close {
                     painter.rounded(close, self.px(4.0), theme.border);
                 }
-                if self.tabs[i].editor.doc.is_dirty() && !over_close {
+                if self.tabs[i].is_dirty() && !over_close {
                     let r = 3.5 * u;
                     let dot = Rect { x: cx - r, y: cy - r, w: 2.0 * r, h: 2.0 * r };
                     painter.rounded(dot, r, theme.text);
@@ -1684,7 +1792,7 @@ impl Shell {
     fn draw_field(&mut self, painter: &mut Painter, field: &Field, area: Rect, hint: &str, target: Target) {
         let theme = self.ui.theme;
         let focused = match self.focus {
-            Focus::Page => false,
+            Focus::Page | Focus::Comment => false,
             Focus::Popup => target == Target::PopupField,
             Focus::Find => target == Target::FindField,
             Focus::Replace => target == Target::ReplaceField,

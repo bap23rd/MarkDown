@@ -15,6 +15,8 @@ pub struct Settings {
     pub outline: bool,
     /// Show the formatting buttons.
     pub toolbar: bool,
+    /// Who comments are from; the Windows user name if empty.
+    pub name: String,
     /// Most recent first.
     pub recent: Vec<PathBuf>,
     /// `None` keeps settings in memory only.
@@ -23,7 +25,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { dark: false, outline: false, toolbar: true, recent: vec![], file: None }
+        Self { dark: false, outline: false, toolbar: true, name: String::new(), recent: vec![], file: None }
     }
 }
 
@@ -45,6 +47,7 @@ impl Settings {
                 Some(("dark", value)) => settings.dark = value == "yes",
                 Some(("outline", value)) => settings.outline = value == "yes",
                 Some(("toolbar", value)) => settings.toolbar = value != "hidden",
+                Some(("name", value)) => settings.name = value.trim().to_owned(),
                 Some(("recent", path)) if settings.recent.len() < RECENT => {
                     settings.recent.push(path.into());
                 }
@@ -52,6 +55,12 @@ impl Settings {
             }
         }
         settings
+    }
+
+    pub fn author(&self) -> String {
+        let user = || std::env::var("USERNAME").ok().filter(|n| !n.is_empty());
+        let own = Some(self.name.clone()).filter(|n| !n.is_empty());
+        own.or_else(user).unwrap_or_else(|| "Me".into())
     }
 
     /// Where pictures wait until their document has a file of its own.
@@ -65,6 +74,9 @@ impl Settings {
         let word = |on: bool| if on { "yes" } else { "no" };
         let mut text = format!("dark={}\noutline={}\n", word(self.dark), word(self.outline));
         text += if self.toolbar { "toolbar=shown\n" } else { "toolbar=hidden\n" };
+        if !self.name.is_empty() {
+            text += &format!("name={}\n", self.name);
+        }
         for path in &self.recent {
             text += &format!("recent={}\n", path.display());
         }

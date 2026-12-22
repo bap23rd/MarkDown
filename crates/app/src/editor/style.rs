@@ -30,20 +30,20 @@ pub const LINE_SPACINGS: [(&str, &str); 4] =
 pub const OTHER: &str = "custom";
 
 /// A tag of ours in the text.
-struct Tagged {
+pub(super) struct Tagged {
     element: Range<usize>,
     /// The opening and closing tags.
-    open: Range<usize>,
-    close: Range<usize>,
+    pub open: Range<usize>,
+    pub close: Range<usize>,
 }
 
 impl Tagged {
-    fn inner(&self) -> Range<usize> {
+    pub fn inner(&self) -> Range<usize> {
         self.open.end..self.close.start
     }
 }
 
-fn tagged(text: &str, content: &Content, name: &str) -> Vec<Tagged> {
+pub(super) fn tagged(text: &str, content: &Content, name: &str) -> Vec<Tagged> {
     let mut found = vec![];
     for (i, element) in content.elements.iter().enumerate() {
         let ours = text[element.clone()]
@@ -91,7 +91,7 @@ fn around(text: &str, content: &Content, name: &str, span: &Range<usize>) -> Opt
 }
 
 /// Widen `span` so that tags around it nest properly with what is there.
-fn nesting(text: &str, content: &Content, mut span: Range<usize>) -> Range<usize> {
+pub(super) fn nesting(text: &str, content: &Content, mut span: Range<usize>) -> Range<usize> {
     loop {
         let before = span.clone();
         for e in &content.elements {
@@ -155,7 +155,7 @@ fn clear(text: &str, content: &Content, name: &str, span: &Range<usize>) -> Step
         .collect()
 }
 
-fn takes_style(row: &Row) -> bool {
+pub(super) fn takes_style(row: &Row) -> bool {
     matches!(row.kind, RowKind::Paragraph | RowKind::Heading(_) | RowKind::Table { .. })
 }
 

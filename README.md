@@ -49,6 +49,15 @@ Live view never shows the characters that style the text; Source view does.
 Click the box above a block of code to name its language, and right-click for
 the ways to copy.
 
+## Comments
+
+Select some text and press Ctrl+M, or right-click and choose Comment. Reply,
+resolve and delete from the panel beside the page (Ctrl+Shift+C shows and
+hides it). The text only marks what a comment is about; the threads are kept in
+the `.mdp` file, so a plain `.md` file is offered a `.mdp` when you save.
+Comments carry your Windows user name, or the `name=` line in
+`%APPDATA%\MarkDown\settings.txt`.
+
 ## Beyond Markdown
 
 The toolbar adds text colour, highlight, underline, superscript, subscript,

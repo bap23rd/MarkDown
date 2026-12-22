@@ -3,6 +3,7 @@
 
 mod fold;
 mod format;
+mod comment;
 mod hit;
 mod live;
 mod picture;
@@ -21,6 +22,7 @@ use crate::images::Images;
 use crate::layout::{Engine, Float, Rect, RowLayout, TextBox};
 
 pub use format::Format;
+pub use comment::Mark;
 pub use style::{COLOURS, HIGHLIGHTS, LETTER_SPACINGS, LINE_SPACINGS, OTHER};
 
 /// Text column width, before scaling.
@@ -91,6 +93,8 @@ pub struct Editor {
     outside: Option<live::Outside>,
     /// Search matches to show, in order.
     pub highlights: Vec<Range<usize>>,
+    /// Text with comments on it, and whether it is the one being looked at.
+    pub commented: Vec<(Range<usize>, bool)>,
     pub scroll: f32,
     pub width: f32,
     pub height: f32,
@@ -115,6 +119,7 @@ impl Editor {
             pending: vec![],
             outside: None,
             highlights: vec![],
+            commented: vec![],
             scroll: 0.0,
             width: 800.0,
             height: 600.0,

@@ -91,6 +91,17 @@ impl Field {
         self.anchor = self.head;
     }
 
+    /// The two ends of the selection; the second is the cursor.
+    pub fn ends(&self) -> (usize, usize) {
+        (self.anchor, self.head)
+    }
+
+    /// Put the cursor at a point in text wrapped over several lines.
+    pub fn click_at(&mut self, layout: &Layout<Ink>, x: f32, y: f32) {
+        self.head = Cursor::from_point(layout, x, y).index().min(self.text.len());
+        self.anchor = self.head;
+    }
+
     /// Where the selection starts and ends, and the cursor, in pixels.
     pub fn measure(&self, layout: &Layout<Ink>) -> (f32, f32, f32) {
         let x = |at: usize| {

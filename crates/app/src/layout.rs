@@ -553,6 +553,13 @@ impl Engine {
         layout
     }
 
+    /// Interface text wrapped to a width.
+    pub fn paragraph(&mut self, text: &str, size: f32, color: Color, width: f32) -> Layout<Ink> {
+        let mut layout = self.label(text, size, color);
+        layout.break_all_lines(Some(width));
+        layout
+    }
+
     /// What to draw beside a list item.
     pub fn marker(&mut self, marker: &Marker) -> Option<Layout<Ink>> {
         let text = match marker {

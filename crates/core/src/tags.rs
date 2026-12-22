@@ -29,6 +29,10 @@ pub fn styled(name: &str, attributes: &str, outer: Style) -> Option<Style> {
             style.mark_color = color(&value);
         }
         "u" => style.underline = true,
+        // Looks no different: what it marks is drawn behind the text.
+        "cm" => {
+            attribute(attributes, "id")?.parse::<u32>().ok()?;
+        }
         "sup" => style.raise = 1,
         "sub" => style.raise = -1,
         _ => return None,

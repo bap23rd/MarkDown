@@ -53,6 +53,11 @@ impl File {
         }
     }
 
+    /// Where a `.mdp` is unpacked, if this is one.
+    pub fn package_folder(&self) -> Option<&Path> {
+        self.package.as_ref().map(|p| p.folder())
+    }
+
     /// The folder that relative links start from.
     pub fn folder(&self) -> Option<&Path> {
         match &self.package {

@@ -42,6 +42,9 @@ pub struct Theme {
     pub mark: Color,
     /// Behind text matching a search.
     pub found: Color,
+    /// Behind text with a comment on it, and the comment being looked at.
+    pub comment: Color,
+    pub comment_active: Color,
     pub code: CodeColors,
 }
 
@@ -110,6 +113,8 @@ pub const LIGHT: Theme = Theme {
     selection: Color::rgb(0xcf, 0xde, 0xfb),
     mark: Color::rgb(0xff, 0xf0, 0x9e),
     found: Color::rgb(0xfd, 0xe3, 0xb8),
+    comment: Color::rgb(0xfb, 0xee, 0xcb),
+    comment_active: Color::rgb(0xf8, 0xd9, 0x8a),
     code: CodeColors {
         comment: Color::rgb(0x63, 0x6c, 0x76),
         keyword: Color::rgb(0xb3, 0x1d, 0x35),
@@ -134,6 +139,8 @@ pub const DARK: Theme = Theme {
     selection: Color::rgb(0x2f, 0x48, 0x78),
     mark: Color::rgb(0x6b, 0x5a, 0x14),
     found: Color::rgb(0x6a, 0x4a, 0x1c),
+    comment: Color::rgb(0x45, 0x3a, 0x1e),
+    comment_active: Color::rgb(0x6e, 0x57, 0x1f),
     code: CodeColors {
         comment: Color::rgb(0x9a, 0xa2, 0xab),
         keyword: Color::rgb(0xff, 0x8c, 0x85),

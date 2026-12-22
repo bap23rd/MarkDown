@@ -28,6 +28,7 @@ pub const DIVIDER: &str = "M5 12h14";
 
 pub const LINK: &str = "M10 7.5l2-2a4.5 4.5 0 0 1 6.5 6.5l-2 2M14 16.5l-2 2a4.5 4.5 0 0 1-6.5-6.5l2-2\
     M9.5 14.5l5-5";
+pub const COMMENT: &str = "M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-7l-5 4v-4H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM8 9h8M8 12.5h5";
 pub const PICTURE: &str = "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z\
     M10.8 9a1.8 1.8 0 1 1-3.6 0a1.8 1.8 0 1 1 3.6 0zM21 15.5l-4.5-4.5L6.5 21";
 pub const TABLE: &str =

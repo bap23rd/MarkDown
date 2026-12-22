@@ -536,13 +536,46 @@ impl Main {
             let dialog = save_dialog(&self.window, package).set_file_name(name);
             modal(&self.window, || dialog.save_file())
         });
-        let Some(path) = target else { return false };
+        let Some(mut path) = target else { return false };
+        if !package::is_package(&path) && self.shell.has_comments() {
+            let Some(chosen) = self.keep_comments(path) else { return false };
+            path = chosen;
+        }
         match self.shell.save(path.clone()) {
             Ok(()) => true,
             Err(error) => {
                 self.report("Could not save", &path, &error);
                 false
             }
+        }
+    }
+
+    /// Plain Markdown cannot hold comments: offer a package instead. `None`
+    /// to not save at all.
+    fn keep_comments(&mut self, path: PathBuf) -> Option<PathBuf> {
+        let (package, without) = ("Save as .mdp".to_owned(), "Save without comments".to_owned());
+        let dialog = MessageDialog::new()
+            .set_parent(&self.window)
+            .set_level(MessageLevel::Warning)
+            .set_title("MarkDown")
+            .set_description("A plain Markdown file cannot keep comments. A .mdp file can.")
+            .set_buttons(MessageButtons::YesNoCancelCustom(
+                package.clone(),
+                without.clone(),
+                "Cancel".into(),
+            ));
+        match modal(&self.window, || dialog.show()) {
+            MessageDialogResult::Custom(answer) if answer == package => {
+                let name = path.with_extension("mdp");
+                let mut dialog = save_dialog(&self.window, true)
+                    .set_file_name(name.file_name()?.to_string_lossy());
+                if let Some(folder) = path.parent() {
+                    dialog = dialog.set_directory(folder);
+                }
+                modal(&self.window, || dialog.save_file())
+            }
+            MessageDialogResult::Custom(answer) if answer == without => Some(path),
+            _ => None,
         }
     }
 
@@ -568,7 +601,7 @@ impl Main {
 
     /// Ask about unsaved work before anything that would lose it.
     fn may_close(&mut self, tab: usize) -> bool {
-        if !self.shell.tabs[tab].editor.doc.is_dirty() {
+        if !self.shell.tabs[tab].is_dirty() {
             return true;
         }
         // Show what is being asked about.

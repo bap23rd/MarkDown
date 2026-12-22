@@ -160,7 +160,12 @@ const GROUPS: [Group; 9] = [
     Group {
         name: "Insert",
         icon: icons::INSERT,
-        buttons: &[format(Format::Link), Command::Picture, format(Format::Table)],
+        buttons: &[
+            format(Format::Link),
+            Command::Picture,
+            format(Format::Table),
+            Command::AddComment,
+        ],
         keep: 0,
         more: true,
         joined: false,
@@ -168,6 +173,7 @@ const GROUPS: [Group; 9] = [
             Some(format(Format::Link)),
             Some(Command::Picture),
             Some(format(Format::Table)),
+            Some(Command::AddComment),
             None,
             Some(format(Format::LineBreak)),
             Some(format(Format::Quote)),
@@ -407,6 +413,7 @@ impl Shell {
 fn icon(command: Command) -> &'static str {
     match command {
         Command::Picture => icons::PICTURE,
+        Command::AddComment => icons::COMMENT,
         Command::Format(format) => match format {
             Format::Bold => icons::BOLD,
             Format::Italic => icons::ITALIC,
