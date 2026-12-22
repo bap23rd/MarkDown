@@ -19,6 +19,12 @@ use windows::core::{HSTRING, Interface, PWSTR, w};
 use windows_registry::{CURRENT_USER, Key};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Put beside the program, as the licences ask that they travel with it.
+const LICENCES: [(&str, &str); 2] = [
+    ("LICENSE.txt", include_str!("../../../LICENSE")),
+    ("THIRD-PARTY-NOTICES.txt", include_str!("../../../THIRD-PARTY-NOTICES.txt")),
+];
 const NAME: &str = "MarkDown";
 const PROGRAM: &str = "markdown.exe";
 /// The file type, by the name version 0.2 gave it.
@@ -108,6 +114,10 @@ impl Place {
         let _ = std::fs::remove_file(&aside);
         // Version 0.2 had a separate one, which would undo only its own work.
         let _ = std::fs::remove_file(self.folder.join("uninstall.exe"));
+
+        for (name, text) in LICENCES {
+            std::fs::write(self.folder.join(name), text)?;
+        }
 
         make_shortcut(&self.shortcut, &self.program())?;
         self.register(program.len())?;
@@ -202,6 +212,9 @@ impl Place {
                 std::fs::rename(&path, &aside)?;
             }
             leftovers.push(aside);
+        }
+        for (name, _) in LICENCES {
+            let _ = std::fs::remove_file(self.folder.join(name));
         }
         // Only if there is nothing else in it.
         let _ = std::fs::remove_dir(&self.folder);

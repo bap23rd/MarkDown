@@ -72,7 +72,11 @@ fn uninstalling_leaves_nothing_behind() {
     s.place.install(b"program").unwrap();
     assert_eq!(s.place.installed().as_deref(), Some(VERSION));
     assert_eq!(std::fs::read(s.place.program()).unwrap(), b"program");
-    assert_eq!(std::fs::read_dir(&s.place.folder).unwrap().count(), 1);
+    // The licences travel with the program.
+    for name in ["LICENSE.txt", "THIRD-PARTY-NOTICES.txt"] {
+        assert!(std::fs::metadata(s.place.folder.join(name)).unwrap().len() > 500, "{name}");
+    }
+    assert_eq!(std::fs::read_dir(&s.place.folder).unwrap().count(), 3);
 
     let program = s.place.program().display().to_string();
     let kind = s.get("Classes\\.md", "").unwrap();
@@ -147,7 +151,8 @@ fn a_running_program_can_be_replaced_and_removed() {
     let mut first = s.running();
     let mut second = s.running();
     assert!(first.try_wait().unwrap().is_none(), "the first still runs");
-    assert_eq!(std::fs::read_dir(&s.place.folder).unwrap().count(), 2);
+    // The new program, the running one moved aside, and the two licences.
+    assert_eq!(std::fs::read_dir(&s.place.folder).unwrap().count(), 4);
 
     let leftovers = s.place.uninstall().unwrap();
     assert_eq!(leftovers.len(), 2);

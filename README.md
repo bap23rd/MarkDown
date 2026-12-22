@@ -211,4 +211,6 @@ cargo test --profile quick
 
 ## Licence
 
-[MIT](LICENSE).
+MarkDown is [MIT](LICENSE) licensed. The libraries built into it keep their own
+licences, listed in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt). The
+installer puts both beside the program.
