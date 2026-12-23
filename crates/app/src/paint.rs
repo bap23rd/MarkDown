@@ -263,6 +263,14 @@ impl Painter {
         let indent = left + layout.indent;
         let language = layout.language.clone();
 
+        // A wide table shows only through its window.
+        let window = layout.pan.map(|pan| Rect {
+            x: left + pan.left,
+            y: top,
+            w: pan.view + s.round().max(1.0),
+            h: layout.height,
+        });
+        let outside = window.map(|window| self.narrow(window));
         self.backdrop(row, layout, left, top, column, s, theme);
         let (depth, open) = editor.folding(i);
         // A line beside what is inside each dropdown.
@@ -331,6 +339,16 @@ impl Painter {
                     }
                 }
             }
+        }
+
+        if let Some(outside) = outside {
+            self.clip = outside;
+        }
+        if let Some((track, thumb)) = editor.pan_bar(i) {
+            let shift = place.y - editor.scroll;
+            let moved = |r: Rect| Rect { x: place.x + r.x, y: r.y + shift, ..r };
+            self.rounded(moved(track), track.h / 2.0, theme.panel);
+            self.rounded(moved(thumb), thumb.h / 2.0, theme.border);
         }
 
         if let Some((area, language)) = language {

@@ -271,6 +271,8 @@ pub struct Shell {
     last_click: Option<Instant>,
     /// Where in the scroll bar's thumb it was grabbed.
     scroll_grab: Option<f32>,
+    /// A wide table's scroll bar being dragged.
+    pan_grab: Option<(usize, f32)>,
     panel: comments::Panel,
     list: checklist::List,
     connect: Option<connect::Connect>,
@@ -311,6 +313,7 @@ impl Shell {
             clicks: 0,
             last_click: None,
             scroll_grab: None,
+            pan_grab: None,
             panel: comments::Panel::default(),
             list: checklist::List::default(),
             connect: None,
@@ -1470,6 +1473,11 @@ impl Shell {
             return Outcome::Done;
         }
         let editor = self.editor();
+        if let Some(grab) = editor.pan_grab(x, y + editor.scroll) {
+            self.pan_grab = Some(grab);
+            return Outcome::Done;
+        }
+        let editor = self.editor();
         if let Some((row, area)) = editor.language_at(x, y + editor.scroll) {
             let at = (page.x + area.x, page.y + area.y - editor.scroll);
             let language = editor.language(row);
@@ -1520,9 +1528,14 @@ impl Shell {
             self.drag_scroll(y - page.y);
             return Outcome::Done;
         }
+        if let Some(grab) = self.pan_grab {
+            self.editor().pan_drag(grab, x - page.x);
+            return Outcome::Done;
+        }
         let editor = self.editor();
         if editor.dragging {
             let y = y - page.y;
+            editor.pan_towards(x - page.x, y + editor.scroll);
             editor.point(x - page.x, y, true);
             if y < 0.0 || y > page.h {
                 editor.scroll_by(if y < 0.0 { y } else { y - page.h });
@@ -1553,7 +1566,7 @@ impl Shell {
     }
 
     pub fn mouse_up(&mut self) -> Outcome {
-        self.scroll_grab = None;
+        (self.scroll_grab, self.pan_grab) = (None, None);
         if self.end_resize() {
             return Outcome::Done;
         }
@@ -1602,6 +1615,28 @@ impl Shell {
         }
     }
 
+    /// The wheel turned sideways, or with Shift. Scrolls a wide table under
+    /// the mouse; false if there is none there.
+    pub fn pan(&mut self, amount: f32) -> bool {
+        if self.menu.is_some() || self.connecting() {
+            return false;
+        }
+        let (x, y) = self.mouse;
+        let page = self.page();
+        let over_other = self.other_page().filter(|p| p.contains(x, y));
+        let tab = self.tab();
+        let (editor, place) = match (&mut tab.other, over_other) {
+            (Some(other), Some(place)) => (&mut other.editor, place),
+            _ if page.contains(x, y) => (&mut tab.editor, page),
+            _ => return false,
+        };
+        let panned = editor.pan_at(y - place.y + editor.scroll, amount);
+        if panned {
+            (self.picture, self.link_tip) = (None, None);
+        }
+        panned
+    }
+
     fn drag_scroll(&mut self, y: f32) {
         let Some(grab) = self.scroll_grab else { return };
         let page = self.page();
@@ -1630,6 +1665,9 @@ impl Shell {
             return None;
         }
         let place = editor.cursor_rect();
+        if editor.panned_away(place.x) {
+            return None;
+        }
         let top = (place.y - editor.scroll).round();
         let (y0, y1) = (top.max(0.0), (top + place.h).min(page.h));
         (y1 > y0).then(|| Rect { x: page.x + place.x.round(), y: page.y + y0, w, h: y1 - y0 })

@@ -234,6 +234,7 @@ impl Shell {
         editor.triangle_at(x, y).is_some()
             || editor.task_at(x, y).is_some()
             || editor.language_at(x, y).is_some()
+            || editor.pan_grab(x, y).is_some()
     }
 
     pub(super) fn draw_link_tip(&mut self, painter: &mut Painter) {

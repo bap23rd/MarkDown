@@ -32,6 +32,7 @@ impl Editor {
         let (left, top) = (self.column_left(), self.tops[i]);
         let Some(layout) = &self.slots[i].layout else { return vec![] };
         let mut found = vec![];
+        let seen = layout.pan.map(|p| (left + p.left, left + p.left + p.view));
         for (text_box, content) in layout.boxes.iter().zip(&self.tree.rows[i].content) {
             let pieces: Vec<&Piece> = content
                 .pieces
@@ -42,7 +43,10 @@ impl Editor {
                 let Some(piece) = pieces.get(picture.id) else { continue };
                 let r = picture.rect;
                 let rect = Rect { x: left + text_box.x + r.x, y: top + text_box.y + r.y, ..r };
-                found.push((piece.range.start, rect));
+                // Not one scrolled out of sight in a wide table.
+                if seen.is_none_or(|(a, b)| rect.x + rect.w > a && rect.x < b) {
+                    found.push((piece.range.start, rect));
+                }
             }
         }
         found

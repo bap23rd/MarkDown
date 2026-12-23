@@ -292,11 +292,16 @@ impl ApplicationHandler<Event> for App {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let lines = 3.0 * main.shell.editor().engine.line_height();
-                let amount = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y * lines,
-                    MouseScrollDelta::PixelDelta(p) => p.y as f32,
+                let (x, y) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (x * lines, y * lines),
+                    MouseScrollDelta::PixelDelta(p) => (p.x as f32, p.y as f32),
                 };
-                main.shell.scroll(-amount);
+                // Sideways, or with Shift, moves a wide table under the mouse.
+                let sideways = if main.modifiers.shift_key() { x + y } else { x };
+                let across = main.modifiers.shift_key() || x.abs() > y.abs();
+                if !(across && main.shell.pan(-sideways)) {
+                    main.shell.scroll(-y);
+                }
                 main.stale = true;
                 main.window.request_redraw();
             }

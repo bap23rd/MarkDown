@@ -6,6 +6,7 @@ mod format;
 mod comment;
 mod hit;
 mod live;
+mod pan;
 mod picture;
 mod style;
 
@@ -67,6 +68,8 @@ struct Slot {
     paired: bool,
     hidden: bool,
     depth: u8,
+    /// How far a wide table has been scrolled sideways.
+    pan: f32,
 }
 
 pub struct Editor {
@@ -166,6 +169,9 @@ impl Editor {
 
     pub fn resize(&mut self, width: f32, height: f32) {
         let before = self.column_width();
+        if width != self.width {
+            self.forget_tables();
+        }
         (self.width, self.height) = (width, height);
         if self.column_width() != before {
             self.forget_layouts();
@@ -273,10 +279,18 @@ impl Editor {
                     paired: false,
                     hidden: false,
                     depth: 0,
+                    pan: 0.0,
                 }
             })
             .collect();
         drop(kept);
+        let mut fresh = fresh;
+        // Typing in a wide table leaves it scrolled where it was.
+        if fresh.len() == replaced.len() {
+            for (new, old) in fresh.iter_mut().zip(&self.slots[replaced.clone()]) {
+                new.pan = old.pan;
+            }
+        }
         self.slots.splice(replaced, fresh);
         self.tops_stale = true;
         self.refold();
@@ -315,7 +329,8 @@ impl Editor {
             return 0.0;
         }
         let width = self.column_width();
-        let layout = self.engine.row(
+        self.engine.spare = (self.column_left() - MARGIN * self.engine.scale).max(0.0);
+        let mut layout = self.engine.row(
             self.doc.text(),
             &self.tree.rows[i],
             width,
@@ -323,6 +338,7 @@ impl Editor {
             &mut self.images,
         );
         let slot = &mut self.slots[i];
+        layout.pan_to(slot.pan);
         let change = layout.height - slot.height;
         slot.height = layout.height;
         slot.layout = Some(layout);
@@ -544,9 +560,13 @@ impl Editor {
         }
         self.ensure_after_floats(i);
         self.update_tops();
-        let (x, y) = (x - self.column_left(), y - self.tops[i]);
+        let (mut x, y) = (x - self.column_left(), y - self.tops[i]);
         let start = self.tree.rows[i].range.start;
         let Some(layout) = &self.slots[i].layout else { return start };
+        // Only what can be seen of a wide table can be pointed at.
+        if let Some(pan) = layout.pan {
+            x = x.clamp(pan.left, pan.left + pan.view - 1.0);
+        }
         let distance = |b: &TextBox| {
             let dx = (b.area.x - x).max(x - b.area.x - b.area.w).max(0.0);
             let dy = (b.area.y - y).max(y - b.area.y - b.area.h).max(0.0);
@@ -855,6 +875,7 @@ impl Editor {
                 break;
             }
         }
+        self.pan_to_cursor();
     }
 
     // ---- Editing -----------------------------------------------------------

@@ -31,6 +31,9 @@ impl Editor {
         let i = self.row_at_y(y);
         let (x, y) = (x - self.column_left(), y - self.tops[i]);
         let layout = self.slots[i].layout.as_ref()?;
+        if layout.pan.is_some_and(|pan| x < pan.left || x > pan.left + pan.view) {
+            return None;
+        }
         let row = &self.tree.rows[i];
         for (text_box, content) in layout.boxes.iter().zip(&row.content) {
             let (x, y) = (f64::from(x - text_box.x), f64::from(y - text_box.y));

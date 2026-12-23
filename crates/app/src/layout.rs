@@ -89,6 +89,8 @@ pub struct RowLayout {
     pub boxes: Vec<TextBox>,
     /// Column edges and row edges of a table.
     pub grid: Option<(Vec<f32>, Vec<f32>)>,
+    /// For a table too wide to show at once.
+    pub pan: Option<Pan>,
     /// Left edge of the row's text.
     pub indent: f32,
     pub floats_in: Vec<Float>,
@@ -97,6 +99,41 @@ pub struct RowLayout {
     pub language: Option<(Rect, String)>,
 }
 
+/// A table seen through a window narrower than itself.
+#[derive(Clone, Copy, Debug)]
+pub struct Pan {
+    /// Left edge and width of what can be seen, from the text column's left.
+    pub left: f32,
+    pub view: f32,
+    /// Width of the whole table.
+    pub content: f32,
+    /// How far along it has been scrolled.
+    pub at: f32,
+}
+
+impl RowLayout {
+    /// Scroll a wide table sideways, as far as it goes.
+    pub fn pan_to(&mut self, at: f32) {
+        let Some(pan) = &mut self.pan else { return };
+        let at = at.clamp(0.0, pan.content - pan.view).round();
+        let by = pan.at - at;
+        pan.at = at;
+        for x in self.grid.iter_mut().flat_map(|(xs, _)| xs) {
+            *x += by;
+        }
+        for text_box in &mut self.boxes {
+            text_box.x += by;
+            text_box.area.x += by;
+        }
+    }
+}
+
+/// Width a column of a scrolling table may have before its text wraps.
+const COMFORTABLE: f32 = 130.0;
+
+/// Widest a table spreads past the text column, before scaling.
+const WIDEST_TABLE: f32 = 1200.0;
+
 pub struct Engine {
     fonts: FontContext,
     context: LayoutContext<Ink>,
@@ -104,6 +141,8 @@ pub struct Engine {
     pub theme: Theme,
     /// Every line in a fixed-width font, for the source view.
     pub source_mode: bool,
+    /// Space beside the text column, on each side, that a table may use.
+    pub spare: f32,
 }
 
 /// An image with its size on screen.
@@ -125,6 +164,7 @@ impl Engine {
             scale,
             theme: theme::LIGHT,
             source_mode: false,
+            spare: 0.0,
         }
     }
 
@@ -136,6 +176,7 @@ impl Engine {
             scale: self.scale,
             theme: self.theme,
             source_mode: false,
+            spare: 0.0,
         }
     }
 
@@ -191,6 +232,7 @@ impl Engine {
             height: 0.0,
             boxes: vec![],
             grid: None,
+            pan: None,
             indent: self.indent(&row.containers),
             floats_in: floats_in.clone(),
             floats_out: vec![],
@@ -281,7 +323,7 @@ impl Engine {
     ) {
         let s = self.scale;
         let columns = align.len().max(1);
-        let (pad_x, pad_y) = (11.0 * s, 5.0 * s);
+        let (mut pad_x, pad_y) = (11.0 * s, 5.0 * s);
         // Share the width by content, but never below what the longest word
         // needs while there is room.
         let mut widest = vec![0f32; columns];
@@ -295,34 +337,57 @@ impl Engine {
             widest[column] = widest[column].max(measured.max + 2.0 * pad_x + 1.0);
             narrowest[column] = narrowest[column].max(measured.min + 2.0 * pad_x + 1.0);
         }
+        // A table may reach past the text column: to both sides, or only to the
+        // right of a quote or list.
+        let sides = if out.indent == 0.0 { 2.0 } else { 1.0 };
+        let most = (width + sides * self.spare).min((WIDEST_TABLE * s).max(width));
+        // With no room for the longest words, close the cells up first.
+        if narrowest.iter().sum::<f32>() > most {
+            let less = 5.0 * s;
+            pad_x -= less;
+            for w in widest.iter_mut().chain(&mut narrowest) {
+                *w -= 2.0 * less;
+            }
+        }
         let total: f32 = widest.iter().sum();
         let least: f32 = narrowest.iter().sum();
-        let widths: Vec<f32> = if total <= width {
-            widest.iter().map(|w| w * width / total).collect()
-        } else if least < width {
+        let view = total.clamp(width, most);
+        let widths: Vec<f32> = if total <= view {
+            widest.iter().map(|w| w * view / total).collect()
+        } else if least < view {
             // Columns that need less than an equal share get what they need;
             // the rest divide what remains.
             let mut order: Vec<usize> = (0..columns).collect();
             order.sort_by(|a, b| widest[*a].total_cmp(&widest[*b]));
             let mut widths = vec![0.0; columns];
-            let mut left = width;
+            let mut left = view;
             let mut reserved = least;
             for (done, c) in order.into_iter().enumerate() {
                 reserved -= narrowest[c];
                 let share = left / (columns - done) as f32;
-                let most = (left - reserved).max(narrowest[c]);
+                let limit = (left - reserved).max(narrowest[c]);
                 let last = done + 1 == columns;
-                widths[c] = if last { left } else { widest[c].min(share.max(narrowest[c])).min(most) };
+                widths[c] = if last { left } else { widest[c].min(share.max(narrowest[c])).min(limit) };
                 left -= widths[c];
             }
             widths
         } else {
-            vec![width / columns as f32; columns]
+            // The table scrolls instead, with room enough that headings of a
+            // few words do not stack up, and never narrower than the longest.
+            let roomy = |(w, n): (&f32, &f32)| w.min(n.max(COMFORTABLE * s)).ceil();
+            widest.iter().zip(&narrowest).map(roomy).collect()
         };
 
-        let mut xs = vec![out.indent];
+        let outward = if sides == 2.0 { ((view - width) / 2.0).round() } else { 0.0 };
+        let start = out.indent - outward;
+        let mut xs = vec![start];
         for w in &widths {
             xs.push((xs[xs.len() - 1] + w).round());
+        }
+        let content = xs[xs.len() - 1] - start;
+        // A pixel or two of rounding is not worth a scroll bar.
+        if content > view + 2.0 {
+            out.pan = Some(Pan { left: start, view: view.round(), content, at: 0.0 });
         }
         let mut ys = vec![top];
         for (r, cells) in row.content.chunks(columns).enumerate() {
@@ -352,7 +417,9 @@ impl Engine {
             }
             ys.push(bottom);
         }
-        out.height = ys[ys.len() - 1] + 1.0;
+        // Room underneath for the scroll bar.
+        let bar = if out.pan.is_some() { (12.0 * s).round() } else { 0.0 };
+        out.height = ys[ys.len() - 1] + 1.0 + bar;
         out.grid = Some((xs, ys));
     }
 
