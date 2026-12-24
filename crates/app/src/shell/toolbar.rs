@@ -383,7 +383,7 @@ impl Shell {
         }
         let (name, keys) = match self.hover {
             Some(Target::Tool(command)) => self.name_of(command).unwrap_or_default(),
-            Some(Target::Menu(which)) if which >= MENUS.len() => {
+            Some(Target::Menu(which)) if (MENUS.len()..MENUS.len() + GROUPS.len()).contains(&which) => {
                 (GROUPS[which - MENUS.len()].name.to_owned(), "")
             }
             _ => return,

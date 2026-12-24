@@ -16,6 +16,7 @@ use vello_cpu::{
     Glyph, Image, ImageSource, Pixmap, PixmapMut, RasterizerSettings, RenderContext, Resources,
 };
 
+use crate::card::Held;
 use crate::editor::Editor;
 use crate::layout::{Ink, Rect, RowLayout};
 use crate::theme::{Color, Theme};
@@ -329,8 +330,11 @@ impl Painter {
                 Some(pixels) => self.picture(rect, pixels),
                 None => {
                     self.fill(rect, theme.panel);
-                    if picture.path.is_none() {
-                        let text = format!("Image not available: {}", picture.alt);
+                    // The shell fills in the ones that ask.
+                    let asks = picture.held.is_some_and(|held| held != Held::Never);
+                    if picture.path.is_none() && !asks {
+                        let state = if picture.held.is_some() { "Online image, not loaded" } else { "Image not available" };
+                        let text = format!("{state}: {}", picture.alt);
                         let label = editor.engine.label(&text, 12.0, theme.muted);
                         let outside = self.narrow(rect);
                         let y = rect.y + (rect.h - label.height()) / 2.0;
@@ -555,6 +559,13 @@ impl Painter {
         };
         self.path(shape(0.0), border);
         self.path(shape(thick), color);
+    }
+
+    /// Darken what is drawn so far, behind something that wants an answer.
+    pub fn dim(&mut self, rect: Rect) {
+        let shape = area(rect).to_path(0.1);
+        let ink = Drawn::Path(shape, peniko::Color::from_rgba8(0, 0, 0, 110));
+        self.mark(ink, f64::from(rect.y), f64::from(rect.y + rect.h));
     }
 
     /// A soft edge under something that floats above the page.

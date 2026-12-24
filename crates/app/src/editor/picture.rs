@@ -6,6 +6,7 @@ use markdown_core::{Edit, tags};
 use pulldown_cmark::{Event, Parser, Tag};
 
 use super::Editor;
+use crate::card::Held;
 use crate::layout::Rect;
 
 impl Editor {
@@ -46,6 +47,28 @@ impl Editor {
                 // Not one scrolled out of sight in a wide table.
                 if seen.is_none_or(|(a, b)| rect.x + rect.w > a && rect.x < b) {
                     found.push((piece.range.start, rect));
+                }
+            }
+        }
+        found
+    }
+
+    /// The boxes on screen that ask about online pictures: where each picture
+    /// is written, its address, where the box is, and the part of the page it
+    /// shows in, which is less than all of it in a wide table.
+    pub fn asking(&mut self) -> Vec<(usize, String, Rect, Rect)> {
+        let rows = self.visible();
+        let mut found = vec![];
+        // A floating one can hang below its own row.
+        for i in rows.start.saturating_sub(12)..rows.end {
+            let pan = self.slots[i].layout.as_ref().and_then(|l| l.pan);
+            let left = self.column_left();
+            let (x, w) = pan.map_or((0.0, self.width), |p| (left + p.left, p.view));
+            let seen = Rect { x, y: self.scroll, w, h: self.height };
+            for (at, rect) in self.pictures_in(i) {
+                let Some((image, _)) = self.picture(at) else { continue };
+                if self.images.held(&image.src).is_some_and(|held| held != Held::Never) {
+                    found.push((at, image.src, rect, seen));
                 }
             }
         }

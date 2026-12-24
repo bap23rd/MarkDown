@@ -45,7 +45,10 @@ impl Shell {
                 }
                 let editor = self.editor();
                 let y = y - page.y + editor.scroll;
-                editor.picture_under(x - page.x, y).map(|(at, _)| at)
+                let (at, _) = editor.picture_under(x - page.x, y)?;
+                // One that has not been loaded has no size to change.
+                let (image, _) = editor.picture(at)?;
+                editor.images.held(&image.src).is_none().then_some(at)
             }
         }
     }

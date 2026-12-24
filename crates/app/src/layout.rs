@@ -15,6 +15,7 @@ use parley::{
     YieldData,
 };
 
+use crate::card::Held;
 use crate::images::Images;
 use crate::theme::{self, Color, Theme};
 
@@ -66,6 +67,8 @@ pub struct Picture {
     pub rect: Rect,
     pub path: Option<PathBuf>,
     pub alt: String,
+    /// It is somewhere online and has not been allowed.
+    pub held: Option<Held>,
 }
 
 /// One block of flowing text. Tables have one per cell.

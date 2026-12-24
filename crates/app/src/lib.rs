@@ -1,6 +1,7 @@
 //! The desktop app, as a library so tests and tools can drive it.
 
 pub mod assets;
+pub mod card;
 pub mod checklist;
 pub mod comments;
 pub mod connect;

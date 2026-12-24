@@ -32,9 +32,9 @@ impl Shell {
         self.connect = None;
     }
 
-    /// Is the box up, so that nothing else should take input?
-    pub fn connecting(&self) -> bool {
-        self.connect.is_some()
+    /// Is a box up, so that nothing else should take input?
+    pub fn boxed(&self) -> bool {
+        self.connect.is_some() || self.asks_about_files()
     }
 
     fn agent_states(&self) -> Vec<State> {
@@ -248,7 +248,7 @@ impl Shell {
         painter.text(&found, x + pad, under, theme.muted);
     }
 
-    fn push_button(&mut self, painter: &mut Painter, words: &str, area: Rect, target: Target) {
+    pub(super) fn push_button(&mut self, painter: &mut Painter, words: &str, area: Rect, target: Target) {
         let theme = self.ui.theme;
         let thick = self.px(1.0);
         painter.rounded(area, self.px(5.0), theme.border);

@@ -156,7 +156,7 @@ fn a_package_takes_in_pictures_added_after_it_was_saved() {
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(&folder).unwrap();
     let picture = folder.join("dot.png");
-    std::fs::write(&picture, b"png").unwrap();
+    image::RgbaImage::new(1, 1).save_with_format(&picture, image::ImageFormat::Png).unwrap();
     let mut s = shell("hello");
     let package = folder.join("a.mdp");
     ask(&mut s, "save_document", json!({ "path": package })).unwrap();

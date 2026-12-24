@@ -175,8 +175,14 @@ cargo test --profile quick
 
 - Windows only.
 - No spellcheck, printing or screen-reader support yet.
-- Pictures at web addresses are downloaded to be shown, without cookies or
-  sign-in. Untick **View > Internet Access** to stop that.
+- A picture from the web or another computer is not loaded until you say so. A
+  box in its place shows the link, with buttons to load it or everything in the
+  file. **View > Online Pictures** sets the rule: never, ask for every document,
+  ask for every link, or always. Web pictures are fetched without cookies or
+  sign-in. Pictures on your own computer just show.
+- Opening a `.mdp` never runs anything in it. If it holds files MarkDown does not
+  recognise, you are shown them and asked what to do. Links it came with cannot
+  reach files outside it.
 - Settings are in `%APPDATA%\MarkDown\settings.txt`. A `name=` line there sets
   the name on your comments.
 

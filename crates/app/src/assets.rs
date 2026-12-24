@@ -5,8 +5,10 @@
 //! be moved together. A `.mdp` carries them inside it. A document that has no
 //! file yet keeps them in a holding folder until it is saved.
 
-use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::collections::HashSet;
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::Arc;
 
 use image::ImageEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
@@ -38,24 +40,59 @@ pub struct Home {
     pub pictures: PathBuf,
     /// Everything it shows must be inside it.
     pub sealed: bool,
+    /// Links never followed: see [`outside`].
+    pub barred: Barred,
 }
+
+/// Links as they are written.
+pub type Barred = Arc<HashSet<String>>;
 
 impl Home {
     pub fn beside(document: &Path) -> Self {
         let mut name = document.file_stem().unwrap_or_default().to_owned();
         name.push(".assets");
         let base = document.parent().map(Path::to_owned);
-        Self { base, pictures: document.with_file_name(name), sealed: false }
+        let pictures = document.with_file_name(name);
+        Self { base, pictures, sealed: false, barred: Barred::default() }
     }
 
     pub fn inside(package: &Path) -> Self {
         let pictures = package.join(package::ASSETS);
-        Self { base: Some(package.to_owned()), pictures, sealed: true }
+        Self { base: Some(package.to_owned()), pictures, sealed: true, barred: Barred::default() }
     }
 
     pub fn unsaved(holding: &Path) -> Self {
-        Self { base: None, pictures: holding.to_owned(), sealed: false }
+        let pictures = holding.to_owned();
+        Self { base: None, pictures, sealed: false, barred: Barred::default() }
     }
+}
+
+/// The links in a package's text that lead out of its folder. Whoever wrote
+/// the file could aim them at anything on this computer, and saving copies
+/// pictures in, so they are not followed. Ones added while it is open are.
+pub fn outside(text: &str, folder: &Path) -> HashSet<String> {
+    let leads_out = |url: &str| {
+        let [written, decoded] = both(url, folder);
+        !written.starts_with(folder) || !decoded.starts_with(folder)
+    };
+    let links = export::destinations(text).into_iter().map(|(url, _)| url);
+    links.filter(|url| !elsewhere(url) && leads_out(url)).collect()
+}
+
+/// Is this file a picture, going by what it holds and not its name?
+pub fn holds_picture(path: &Path) -> bool {
+    let Ok(reader) = image::ImageReader::open(path).and_then(|r| r.with_guessed_format()) else {
+        return false;
+    };
+    if reader.into_dimensions().is_ok() {
+        return true;
+    }
+    // Not shown here, but a picture to whatever else reads the document.
+    let mut start = vec![];
+    let read = std::fs::File::open(path).and_then(|f| f.take(4096).read_to_end(&mut start));
+    let start = String::from_utf8_lossy(&start);
+    let start = start.trim_start_matches('\u{FEFF}').trim_start();
+    read.is_ok() && (start.starts_with("<svg") || start.starts_with("<?xml") && start.contains("<svg"))
 }
 
 /// Store a picture and return the Markdown that shows it.
@@ -111,12 +148,19 @@ fn carry(
     let own = [from.pictures.as_path(), holding];
     let mut failed = None;
     let mut relink = |url: &str, image: bool| {
+        if from.barred.contains(url) {
+            return None;
+        }
         let file = resolve(url, from.base.as_deref())?;
         // An export or a package takes every picture; a plain move only those
         // kept for this document.
         let kept = own.iter().any(|folder| file.starts_with(folder));
         let wanted = kept || image && (to.sealed || flavor.is_some());
         if !wanted || file.starts_with(&to.pictures) || !file.is_file() {
+            return None;
+        }
+        // A link can name any file. Only a picture is taken in as one.
+        if image && !holds_picture(&file) {
             return None;
         }
         match copy_into(&file, &to.pictures) {
@@ -134,19 +178,76 @@ fn carry(
     failed.map_or(Ok(edits), Err)
 }
 
-/// The file a link means. Web addresses are not fetched.
+/// The file a link means. Web addresses are not fetched, and other computers
+/// are not contacted: merely looking for a file there would do that.
 pub fn resolve(src: &str, folder: Option<&Path>) -> Option<PathBuf> {
-    if src.is_empty() || src.contains("://") || src.starts_with("data:") {
+    if elsewhere(src) {
         return None;
     }
-    // Joining an absolute path, such as `C:\…`, replaces the folder.
     let folder = folder.unwrap_or(Path::new(""));
-    let written = tidy(&folder.join(src));
-    // A name may really contain `%20`.
-    if !src.contains('%') || written.is_file() {
-        return Some(written);
+    let [written, decoded] = both(src, folder);
+    if reach(&written, folder) != Reach::Here || reach(&decoded, folder) != Reach::Here {
+        return None;
     }
-    Some(tidy(&folder.join(decode(src))))
+    // A name may really contain `%20`.
+    let plain = !src.contains('%') || written.is_file();
+    Some(if plain { written } else { decoded })
+}
+
+/// The file a link means on another computer, such as `//server/share/a.png`.
+/// `None` for one on the share the document itself is on.
+pub fn share(src: &str, folder: Option<&Path>) -> Option<PathBuf> {
+    if elsewhere(src) {
+        return None;
+    }
+    let folder = folder.unwrap_or(Path::new(""));
+    let [_, decoded] = both(src, folder);
+    (reach(&decoded, folder) == Reach::Share).then_some(decoded)
+}
+
+/// Not a path at all.
+fn elsewhere(src: &str) -> bool {
+    src.is_empty() || src.contains("://") || src.starts_with("data:")
+}
+
+/// The path as it is written, and with its `%20`s read as spaces. Joining an
+/// absolute path, such as `C:\…`, replaces the folder.
+fn both(src: &str, folder: &Path) -> [PathBuf; 2] {
+    [tidy(&folder.join(src)), tidy(&folder.join(decode(src)))]
+}
+
+#[derive(PartialEq)]
+enum Reach {
+    Here,
+    Share,
+    /// Devices, and ways of writing a path that would hide where it goes.
+    Nowhere,
+}
+
+fn reach(path: &Path, folder: &Path) -> Reach {
+    fn start(path: &Path) -> Option<Prefix<'_>> {
+        match path.components().next() {
+            Some(Component::Prefix(prefix)) => Some(prefix.kind()),
+            _ => None,
+        }
+    }
+    let odd = |part: Component| {
+        matches!(part, Component::Normal(name) if name.to_string_lossy().contains('?'))
+    };
+    if path.components().any(odd) {
+        return Reach::Nowhere;
+    }
+    let text = path.to_string_lossy();
+    match start(path) {
+        Some(prefix) if start(folder) == Some(prefix) => Reach::Here,
+        Some(Prefix::Disk(_) | Prefix::VerbatimDisk(_)) => Reach::Here,
+        Some(Prefix::UNC(..) | Prefix::VerbatimUNC(..)) => Reach::Share,
+        Some(_) => Reach::Nowhere,
+        None if text.starts_with(['/', '\\']) && text[1..].starts_with(['/', '\\']) => {
+            Reach::Nowhere
+        }
+        None => Reach::Here,
+    }
 }
 
 /// Remove `.` and `..`, so paths can be compared.

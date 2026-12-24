@@ -152,7 +152,7 @@ fn the_buttons_set_an_agent_up_and_allow_agents() {
     shell.key(&Key::Character("x".into()), Some("x"), ModifiersState::empty());
     assert_eq!(shell.editor().text(), "");
     shell.key(&Key::Named(NamedKey::Escape), None, ModifiersState::empty());
-    assert!(!shell.connecting());
+    assert!(!shell.boxed());
     let _ = std::fs::remove_dir_all(root);
 }
 

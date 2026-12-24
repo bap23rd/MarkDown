@@ -66,7 +66,7 @@ struct Card {
 impl Tab {
     /// Is there work that saving would keep?
     pub fn is_dirty(&self) -> bool {
-        self.editor.doc.is_dirty() || self.comments.unsaved || self.checklist.unsaved
+        self.editor.doc.is_dirty() || self.comments.unsaved || self.checklist.unsaved || self.trimmed
     }
 
     /// The marks in the text, read again only when it changes.

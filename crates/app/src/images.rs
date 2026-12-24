@@ -11,14 +11,58 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use markdown_core::parse::Image;
 use vello_cpu::Pixmap;
 
-use crate::{assets, web};
+use crate::assets::Barred;
+use crate::card::{Card, Held};
 use crate::layout::{Picture, Rect};
+use crate::settings::Online;
+use crate::{assets, web};
 
 type Key = (PathBuf, u32, u32);
+
+/// Which pictures one document may fetch from elsewhere: the general rule, and
+/// what has been answered about this document while it is open.
+#[derive(Clone, Debug, Default)]
+pub struct Access {
+    pub rule: Online,
+    /// All of them, until it is closed.
+    pub all: bool,
+    pub links: HashMap<String, bool>,
+}
+
+impl Access {
+    pub fn allows(&self, src: &str) -> bool {
+        match self.rule {
+            Online::Never => false,
+            Online::Always => true,
+            _ => self.links.get(src).copied().unwrap_or(self.all),
+        }
+    }
+
+    fn held(&self, src: &str) -> Option<Held> {
+        match self.rule {
+            _ if self.allows(src) => None,
+            Online::Never => Some(Held::Never),
+            _ if self.links.contains_key(src) => Some(Held::Refused),
+            _ => Some(Held::Asks),
+        }
+    }
+
+    pub fn allow_all(&mut self) {
+        self.all = true;
+        self.links.clear();
+    }
+
+    /// A new rule. What was refused may be asked about again.
+    pub fn set_rule(&mut self, rule: Online) {
+        self.rule = rule;
+        self.links.retain(|_, yes| *yes);
+    }
+}
 
 pub struct Images {
     /// Folder that relative paths start from.
     folder: Option<PathBuf>,
+    barred: Barred,
     sizes: HashMap<PathBuf, Option<(f32, f32)>>,
     /// `None` while loading, or if it failed.
     pixels: HashMap<Key, Option<Arc<Pixmap>>>,
@@ -26,8 +70,8 @@ pub struct Images {
     receiver: Receiver<(Key, Option<Pixmap>)>,
     /// Called from the loading thread when a picture is ready to draw.
     wake: Arc<dyn Fn() + Send + Sync>,
-    /// May pictures be fetched from the web?
-    online: bool,
+    /// May pictures be fetched from elsewhere?
+    access: Access,
     /// Has the document any such picture, and how many had arrived when last
     /// asked.
     wants_web: bool,
@@ -38,8 +82,9 @@ impl Images {
     pub fn new(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         let (sender, receiver) = channel();
         let (sizes, pixels) = Default::default();
-        let (online, wants_web, seen) = (false, false, 0);
-        Self { folder: None, sizes, pixels, sender, receiver, wake, online, wants_web, seen }
+        let (folder, barred, access) = Default::default();
+        let (wants_web, seen) = (false, 0);
+        Self { folder, barred, sizes, pixels, sender, receiver, wake, access, wants_web, seen }
     }
 
     /// The document's relative links now start from `folder`.
@@ -49,8 +94,30 @@ impl Images {
         self.pixels.clear();
     }
 
-    pub fn set_online(&mut self, online: bool) {
-        self.online = online;
+    /// Links not to follow.
+    pub fn set_barred(&mut self, barred: Barred) {
+        self.barred = barred;
+    }
+
+    pub fn set_access(&mut self, access: Access) {
+        self.access = access;
+    }
+
+    /// Why this is not loaded, for one that is online and not allowed.
+    pub fn held(&self, src: &str) -> Option<Held> {
+        self.is_online(src).then(|| self.access.held(src)).flatten()
+    }
+
+    /// The box that asks about a picture, if one does.
+    pub fn card(&self, src: &str, available: f32, scale: f32) -> Option<Card> {
+        let held = self.held(src).filter(|held| *held != Held::Never)?;
+        let length = web::spelt_out(src).len();
+        Some(Card::new(length, !web::is_web(src), held, self.access.rule, available, scale))
+    }
+
+    /// Would showing this mean contacting another computer?
+    pub fn is_online(&self, src: &str) -> bool {
+        web::is_web(src) || assets::share(src, self.folder.as_deref()).is_some()
     }
 
     /// Has a picture from the web arrived since this was last asked?
@@ -60,16 +127,27 @@ impl Images {
     }
 
     /// Where the picture is on disk.
-    fn resolve(&self, src: &str) -> Option<PathBuf> {
+    pub fn resolve(&self, src: &str) -> Option<PathBuf> {
         if web::is_web(src) {
-            return self.online.then(|| web::file(src, &self.wake)).flatten();
+            return self.access.allows(src).then(|| web::file(src, &self.wake)).flatten();
+        }
+        if let Some(path) = assets::share(src, self.folder.as_deref()) {
+            return self.access.allows(src).then(|| web::shared(&path, &self.wake)).flatten();
+        }
+        if self.barred.contains(src) {
+            return None;
         }
         assets::resolve(src, self.folder.as_deref())
     }
 
     /// Size on screen, in pixels, never wider than `available`.
     pub fn size(&mut self, image: &Image, available: f32, scale: f32) -> (f32, f32) {
-        self.wants_web |= web::is_web(&image.src);
+        self.wants_web |= self.is_online(&image.src);
+        let share = if image.float.is_some() { 0.7 } else { 1.0 };
+        // Its own size is for the picture, not for a question about it.
+        if let Some(card) = self.card(&image.src, available * share, scale) {
+            return (card.w, card.h);
+        }
         let natural = self.resolve(&image.src).and_then(|path| {
             *self.sizes.entry(path).or_insert_with_key(|path| {
                 // By what it holds: a download has no extension.
@@ -87,7 +165,6 @@ impl Images {
             (None, Some(h)) => (nw, h),
             (None, None) => (nw, nh),
         };
-        let share = if image.float.is_some() { 0.7 } else { 1.0 };
         let shrink = (available * share / (w * scale)).min(1.0);
         ((w * scale * shrink).round().max(1.0), (h * scale * shrink).round().max(1.0))
     }
@@ -95,7 +172,8 @@ impl Images {
     pub fn picture(&self, image: &Image, rect: Rect) -> Picture {
         let known = |p: &PathBuf| matches!(self.sizes.get(p), Some(Some(_)));
         let alt = if image.alt.is_empty() { image.src.clone() } else { image.alt.clone() };
-        Picture { id: 0, rect, path: self.resolve(&image.src).filter(known), alt }
+        let held = self.held(&image.src);
+        Picture { id: 0, rect, path: self.resolve(&image.src).filter(known), alt, held }
     }
 
     /// Pixels at exactly this size, if ready. Starts loading them if not.

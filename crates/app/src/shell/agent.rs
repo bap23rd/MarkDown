@@ -83,7 +83,7 @@ impl Shell {
         let active = i == self.active;
         let tab = &mut self.tabs[i];
         let open = threads(tab).iter().filter(|t| t["resolved"] == false).count();
-        json!({
+        let mut answer = json!({
             "document": tab.id,
             "name": tab.file.name(),
             "path": tab.file.path.as_ref().map(|p| p.display().to_string()),
@@ -91,7 +91,11 @@ impl Shell {
             "unsaved_changes": tab.is_dirty(),
             "open_comments": open,
             "checklist": { "done": tab.checklist.progress().0, "total": tab.checklist.progress().1 },
-        })
+        });
+        if !tab.file.unknown.is_empty() {
+            answer["unrecognised_files"] = json!(tab.file.unknown);
+        }
+        answer
     }
 
     fn agent_open(&mut self, path: &str) -> Answer {

@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::assets::Home;
+use crate::assets::{self, Barred, Home};
 use crate::package::{self, Package};
 
 /// A file's text plus what is needed to write it back exactly as it was.
@@ -19,6 +19,10 @@ pub struct File {
     package: Option<Arc<Package>>,
     /// The file's contents as last read or written here.
     seen: Option<u64>,
+    /// Links it came with that are not followed.
+    barred: Barred,
+    /// Files in the package that this version knows no use for.
+    pub unknown: Vec<String>,
 }
 
 const BOM: &str = "\u{FEFF}";
@@ -27,9 +31,10 @@ impl File {
     pub fn open(path: &Path) -> io::Result<(Self, String)> {
         let mut bytes = std::fs::read(path)?;
         let seen = Some(fingerprint(&bytes));
+        let mut unknown = vec![];
         let package = if package::is_package(path) {
             let package = Package::new()?;
-            bytes = package.unpack(&bytes)?;
+            (bytes, unknown) = package.unpack(&bytes)?;
             Some(Arc::new(package))
         } else {
             None
@@ -45,15 +50,30 @@ impl File {
         let breaks = text.matches('\n').count();
         let windows_lines = breaks > 0 && breaks == text.matches("\r\n").count();
         let text = if windows_lines { text.replace("\r\n", "\n") } else { text };
-        Ok((Self { path: Some(path.to_owned()), windows_lines, byte_order_mark, package, seen }, text))
+        let barred = package.as_ref().map(|p| assets::outside(&text, p.folder()));
+        let barred = Barred::new(barred.unwrap_or_default());
+        let path = Some(path.to_owned());
+        Ok((Self { path, windows_lines, byte_order_mark, package, seen, barred, unknown }, text))
     }
 
     /// Where the document's pictures are. `holding` is for one with no file.
     pub fn home(&self, holding: &Path) -> Home {
-        match (&self.package, &self.path) {
+        let home = match (&self.package, &self.path) {
             (Some(package), _) => Home::inside(package.folder()),
             (None, Some(path)) => Home::beside(path),
             (None, None) => Home::unsaved(holding),
+        };
+        Home { barred: self.barred.clone(), ..home }
+    }
+
+    pub fn barred(&self) -> Barred {
+        self.barred.clone()
+    }
+
+    /// Take out the files this version does not know.
+    pub fn discard_unknown(&mut self) {
+        if let Some(package) = &self.package {
+            self.unknown = package.discard(std::mem::take(&mut self.unknown));
         }
     }
 
@@ -77,7 +97,9 @@ impl File {
             (true, Some(package)) => Some(package.clone()),
             (true, None) => Some(Arc::new(Package::new()?)),
         };
-        Ok(Self { path: Some(path.to_owned()), package, seen: None, ..self.clone() })
+        // They go no further than a package.
+        let unknown = if package.is_some() { self.unknown.clone() } else { vec![] };
+        Ok(Self { path: Some(path.to_owned()), package, seen: None, unknown, ..self.clone() })
     }
 
     /// The text as it is written: line endings and byte order mark restored.

@@ -1,4 +1,4 @@
-//! Pictures from the web.
+//! Pictures from the web, and from other computers on the network.
 //!
 //! Each is downloaded once a run, on a thread of its own, into a temporary
 //! file that is then treated like any picture on disk. Nothing is sent but the
@@ -6,7 +6,8 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -30,8 +31,44 @@ pub fn arrivals() -> u64 {
     ARRIVED.load(Ordering::Acquire)
 }
 
+/// An address with nothing in it that could pass for something else.
+pub fn spelt_out(link: &str) -> String {
+    let mut out = String::new();
+    for c in link.chars() {
+        if c.is_ascii_graphic() {
+            out.push(c);
+        } else {
+            for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                out += &format!("%{byte:02X}");
+            }
+        }
+    }
+    out
+}
+
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
 /// The downloaded file, if it is here. Starts fetching it if not.
-pub fn file(url: &str, wake: &Arc<dyn Fn() + Send + Sync>) -> Option<PathBuf> {
+pub fn file(url: &str, wake: &Wake) -> Option<PathBuf> {
+    let from = url.to_owned();
+    fetch(url, wake, move || get(&from))
+}
+
+/// The same for a file on another computer, which can take as long to answer.
+pub fn shared(path: &Path, wake: &Wake) -> Option<PathBuf> {
+    let from = path.to_owned();
+    fetch(&path.to_string_lossy(), wake, move || {
+        let mut bytes = vec![];
+        std::fs::File::open(from).ok()?.take(LARGEST as u64 + 1).read_to_end(&mut bytes).ok()?;
+        (bytes.len() <= LARGEST).then_some(bytes)
+    })
+}
+
+fn fetch(
+    url: &str,
+    wake: &Wake,
+    get: impl FnOnce() -> Option<Vec<u8>> + Send + 'static,
+) -> Option<PathBuf> {
     let mut fetched = FETCHED.lock().ok()?;
     if let Some(known) = fetched.get(url) {
         return known.clone();
@@ -40,7 +77,7 @@ pub fn file(url: &str, wake: &Arc<dyn Fn() + Send + Sync>) -> Option<PathBuf> {
     fetched.insert(url.to_owned(), None);
     let (url, wake) = (url.to_owned(), wake.clone());
     std::thread::spawn(move || {
-        let Some(bytes) = get(&url) else { return };
+        let Some(bytes) = get() else { return };
         let folder = std::env::temp_dir().join("MarkDown").join("web");
         let path = folder.join(format!("{}-{number}", std::process::id()));
         if std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&path, bytes)).is_err() {
@@ -77,16 +114,37 @@ impl Drop for Handle {
     }
 }
 
-fn get(url: &str) -> Option<Vec<u8>> {
-    let wide: Vec<u16> = url.encode_utf16().collect();
-    // Asking for a length of one and no buffer gives pointers into `wide`.
-    let mut parts = URL_COMPONENTS {
+/// Asking for a length and no buffer gives pointers into the address.
+fn wanted() -> URL_COMPONENTS {
+    URL_COMPONENTS {
         dwStructSize: size_of::<URL_COMPONENTS>() as u32,
         dwHostNameLength: u32::MAX,
         dwUrlPathLength: u32::MAX,
         dwExtraInfoLength: u32::MAX,
         ..Default::default()
-    };
+    }
+}
+
+/// The site an address leads to, as read by what will fetch it: an address can
+/// be written to look like another's.
+pub fn site(url: &str) -> Option<String> {
+    let wide: Vec<u16> = url.encode_utf16().collect();
+    let mut parts = wanted();
+    // SAFETY: the name points into `wide`, which outlives it, with its length.
+    unsafe {
+        WinHttpCrackUrl(&wide, 0, &mut parts).ok()?;
+        let name = parts.lpszHostName;
+        if name.is_null() {
+            return None;
+        }
+        let name = std::slice::from_raw_parts(name.0, parts.dwHostNameLength as usize);
+        Some(String::from_utf16_lossy(name)).filter(|n| !n.is_empty())
+    }
+}
+
+fn get(url: &str) -> Option<Vec<u8>> {
+    let wide: Vec<u16> = url.encode_utf16().collect();
+    let mut parts = wanted();
     // SAFETY: every pointer below is to a live local of the size given, and the
     // parts of the address point into `wide`, which outlives them.
     unsafe {

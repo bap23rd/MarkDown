@@ -48,7 +48,7 @@ fn a_package_carries_its_pictures() {
     // A picture that lives somewhere else entirely.
     let photo = folder.0.join("elsewhere");
     std::fs::create_dir_all(&photo).unwrap();
-    std::fs::write(photo.join("photo.png"), b"not really a picture").unwrap();
+    image::RgbaImage::new(1, 1).save_with_format(photo.join("photo.png"), image::ImageFormat::Png).unwrap();
 
     let mut shell = shell();
     shell.editor().insert("Words\n\n![p](elsewhere/photo.png)\n\n");

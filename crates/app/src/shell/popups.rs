@@ -185,7 +185,7 @@ impl Shell {
         let (x, y) = self.mouse;
         self.close_popup(false);
         self.menu = None;
-        if self.connecting() || self.target(x, y).is_some() {
+        if self.boxed() || self.target(x, y).is_some() {
             return Outcome::Done;
         }
         self.reach(x, y);

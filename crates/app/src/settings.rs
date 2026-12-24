@@ -8,6 +8,35 @@ use std::path::{Path, PathBuf};
 
 const RECENT: usize = 8;
 
+/// When pictures may be fetched from the web or another computer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Online {
+    Never,
+    /// Once for all of a document's pictures.
+    AskDocument,
+    #[default]
+    AskLink,
+    Always,
+}
+
+impl Online {
+    pub const ALL: [(Online, &str); 4] = [
+        (Online::Never, "Never Load"),
+        (Online::AskDocument, "Ask for Every Document"),
+        (Online::AskLink, "Ask for Every Link"),
+        (Online::Always, "Always Load"),
+    ];
+
+    fn word(self) -> &'static str {
+        match self {
+            Online::Never => "no",
+            Online::AskDocument => "ask-document",
+            Online::AskLink => "ask-link",
+            Online::Always => "always",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub dark: bool,
@@ -17,8 +46,7 @@ pub struct Settings {
     pub toolbar: bool,
     /// May agents on this computer read and edit what is open?
     pub agents: bool,
-    /// May pictures be loaded from the web?
-    pub online: bool,
+    pub online: Online,
     /// Who comments are from; the Windows user name if empty.
     pub name: String,
     /// Most recent first.
@@ -29,7 +57,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { dark: false, outline: false, toolbar: true, agents: false, online: true, name: String::new(), recent: vec![], file: None }
+        Self { dark: false, outline: false, toolbar: true, agents: false, online: Online::default(), name: String::new(), recent: vec![], file: None }
     }
 }
 
@@ -52,7 +80,10 @@ impl Settings {
                 Some(("outline", value)) => settings.outline = value == "yes",
                 Some(("toolbar", value)) => settings.toolbar = value != "hidden",
                 Some(("agents", value)) => settings.agents = value == "yes",
-                Some(("online", value)) => settings.online = value != "no",
+                Some(("online", value)) => {
+                    let known = Online::ALL.into_iter().find(|(rule, _)| rule.word() == value);
+                    settings.online = known.map_or(Online::default(), |(rule, _)| rule);
+                }
                 Some(("name", value)) => settings.name = value.trim().to_owned(),
                 Some(("recent", path)) if settings.recent.len() < RECENT => {
                     settings.recent.push(path.into());
@@ -83,8 +114,8 @@ impl Settings {
         if !self.name.is_empty() {
             text += &format!("name={}\n", self.name);
         }
-        if !self.online {
-            text += "online=no\n";
+        if self.online != Online::default() {
+            text += &format!("online={}\n", self.online.word());
         }
         if self.agents {
             text += "agents=yes\n";

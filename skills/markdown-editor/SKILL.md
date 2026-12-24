@@ -173,8 +173,14 @@ It starts folded. Write `<details open>` to start it open.
 - **Local files:** a full path, or one relative to the document. To pack a
   picture into a `.mdp`, refer to it by path and save: it is copied into the
   package and the link rewritten. Read the document again afterwards.
-- **Online pictures** load when the user has **View > Internet Access** on (the
-  default). They stay as links, even in `.mdp`, so they need a connection.
+  - Only files that really are pictures are copied in.
+  - A link leading outside a `.mdp` that was there when it was opened is not
+    followed. If the user wants that picture, ask where it is and link to it
+    again by a different path, such as the full one.
+- **Online pictures** (web addresses and `//server/share` paths) load once the
+  user allows them: by default a box in the picture's place shows the link and
+  asks. Tell the user to expect that. They stay as links, even in `.mdp`, so they need a
+  connection.
   - Use an address you have checked returns an image. Do not guess addresses.
     Some sites refuse odd sizes (Wikimedia allows only set thumbnail widths
     such as 250px).
@@ -189,6 +195,9 @@ pictures), `comments.json` (threads) and `checklist.json`. Never edit these by h
 open; use the tools. The user can turn any document into plain Markdown with
 **File > Export**: *Clean* drops the extended formatting and keeps the words,
 *Compatible* keeps what ordinary HTML shows.
+
+If `list_documents` or `open_document` gives `unrecognised_files`, the package
+holds files MarkDown knows no use for. Tell the user; do not open or run them.
 
 ## Comments
 

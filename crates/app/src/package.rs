@@ -52,20 +52,26 @@ impl Package {
         &self.folder
     }
 
-    /// Unpack an archive, returning the text.
-    pub fn unpack(&self, archive: &[u8]) -> io::Result<Vec<u8>> {
+    /// Unpack an archive, returning the text and the names of any files this
+    /// version knows no use for.
+    pub fn unpack(&self, archive: &[u8]) -> io::Result<(Vec<u8>, Vec<String>)> {
         let damaged = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_owned());
         let mut archive = ZipArchive::new(Cursor::new(archive))
             .map_err(|_| damaged("This is not a .mdp file, or it is damaged."))?;
         let mut left = LARGEST;
         let mut text = None;
+        let mut unknown = vec![];
         for i in 0..archive.len() {
             let entry = archive.by_index(i).map_err(io::Error::other)?;
             if entry.is_dir() {
                 continue;
             }
             // Refuses names that would land outside the folder.
-            let name = entry.enclosed_name().ok_or_else(|| damaged("It holds an unsafe file name."))?;
+            let name = entry
+                .enclosed_name()
+                // On Windows a colon would hide the file behind another.
+                .filter(|name| !name.to_string_lossy().contains(':'))
+                .ok_or_else(|| damaged("It holds an unsafe file name."))?;
             let mut bytes = vec![];
             entry.take(left + 1).read_to_end(&mut bytes)?;
             left = left.checked_sub(bytes.len() as u64).ok_or_else(|| damaged("It is too large."))?;
@@ -76,13 +82,28 @@ impl Package {
                 text = Some(bytes);
                 continue;
             }
-            let target = self.folder.join(name);
+            let target = self.folder.join(&name);
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(target, bytes)?;
+            std::fs::write(&target, bytes)?;
+            if !known(&name, &target) {
+                unknown.push(name.to_string_lossy().replace('\\', "/"));
+            }
         }
-        text.ok_or_else(|| damaged("It holds no document."))
+        unknown.sort();
+        unknown.dedup();
+        Ok((text.ok_or_else(|| damaged("It holds no document."))?, unknown))
+    }
+
+    /// Take files out, so that saving leaves them behind. Returns any that
+    /// could not be removed.
+    pub fn discard(&self, names: Vec<String>) -> Vec<String> {
+        let gone = |name: &String| match std::fs::remove_file(self.folder.join(name)) {
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+            Ok(()) => true,
+        };
+        names.into_iter().filter(|name| !gone(name)).collect()
     }
 
     /// The archive for this text, with the files it uses.
@@ -124,6 +145,20 @@ impl Drop for Package {
         // Only ever the folder made by `new`.
         let _ = std::fs::remove_dir_all(&self.folder);
     }
+}
+
+/// Is this one of the files a package is made of? `file` is where it is now.
+fn known(name: &Path, file: &Path) -> bool {
+    const OWN: [&str; 5] = [
+        MANIFEST,
+        "comments.json",
+        "checklist.json",
+        // Set aside here when they could not be read.
+        "comments.unreadable.json",
+        "checklist.unreadable.json",
+    ];
+    OWN.iter().any(|own| name == Path::new(own))
+        || name.starts_with(ASSETS) && assets::holds_picture(file)
 }
 
 fn files(folder: &Path) -> io::Result<Vec<PathBuf>> {

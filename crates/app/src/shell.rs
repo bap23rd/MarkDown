@@ -8,10 +8,12 @@ mod checklist;
 mod comments;
 mod connect;
 mod icons;
+mod online;
 mod panes;
 mod pictures;
 mod popups;
 mod toolbar;
+mod unknown;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,6 +27,7 @@ use markdown_core::parse::Side;
 use markdown_core::tags;
 
 use crate::assets::{self, Home};
+use crate::card::Choice;
 use crate::checklist::Checklist;
 use crate::comments::{self as threads, Comments};
 use crate::connect::{Agent, Places};
@@ -34,10 +37,10 @@ use crate::editor::{
 use crate::field::Field;
 use crate::file::File;
 use crate::find;
-use crate::images::Images;
+use crate::images::{Access, Images};
 use crate::layout::{Engine, Rect};
 use crate::paint::{Painter, scroll_thumb};
-use crate::settings::Settings;
+use crate::settings::{Online, Settings};
 use crate::theme::{self, Color, Theme};
 
 pub use agent::AGENT;
@@ -47,6 +50,8 @@ pub use popups::Custom;
 
 /// The right-click menu, numbered after all the others.
 const CONTEXT: usize = usize::MAX;
+/// The rules for online pictures, from the box in place of one.
+const ONLINE: usize = usize::MAX - 1;
 
 const MENU_HEIGHT: f32 = 30.0;
 const TABS_HEIGHT: f32 = 34.0;
@@ -98,8 +103,8 @@ pub enum Command {
     Checklist,
     /// Let agents on this computer work with the open documents, or stop.
     Agents,
-    /// Allow or stop loading pictures from the web.
-    Internet,
+    /// When to load pictures from the web or another computer.
+    Online(Online),
     UndoAgent,
     /// The box for setting agents up.
     ConnectAgents,
@@ -171,6 +176,12 @@ pub enum Target {
     SaveSkill(Option<Agent>),
     AgentInfo(Agent),
     CloseConnect,
+    /// A button on the box for an online picture, by its place among them.
+    Online(Choice, usize),
+    /// What to do about files that are not recognised.
+    RemoveFiles,
+    KeepFiles,
+    CloseFiles,
     PreviousMatch,
     NextMatch,
     MatchCase,
@@ -228,6 +239,12 @@ pub struct Tab {
     draft: Option<u64>,
     /// The marks in the text, and the revision they were read from.
     marks: (Option<u64>, Vec<Mark>),
+    /// What it may load from elsewhere.
+    access: Access,
+    /// Its unrecognised files may stay.
+    keeps_unknown: bool,
+    /// Files were taken out of it, which saving makes final.
+    trimmed: bool,
 }
 
 #[derive(Default)]
@@ -286,6 +303,12 @@ pub struct Shell {
     context: (f32, f32),
     /// Where the link under the mouse goes.
     link_tip: Option<String>,
+    /// The addresses of the online pictures asking to be loaded, as drawn.
+    asking: Vec<String>,
+    /// When one of those was last answered.
+    answered: Option<Instant>,
+    /// How far the list of unrecognised files is scrolled.
+    files_scroll: f32,
     /// What was last copied as seen, and as written, so that pasting it here
     /// keeps its styling.
     copied: Option<(String, String)>,
@@ -323,6 +346,9 @@ impl Shell {
             popup: None,
             context: (0.0, 0.0),
             link_tip: None,
+            asking: vec![],
+            answered: None,
+            files_scroll: 0.0,
             copied: None,
         };
         shell.add_tab(String::new(), File::default());
@@ -342,7 +368,9 @@ impl Shell {
     fn add_tab(&mut self, text: String, file: File) {
         let mut images = Images::new(self.wake.clone());
         images.set_folder(file.folder());
-        images.set_online(self.settings.online);
+        images.set_barred(file.barred());
+        let access = Access { rule: self.settings.online, ..Access::default() };
+        images.set_access(access.clone());
         let editor = Editor::new(text, self.ui.another(), images);
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let tab = Tab {
@@ -356,6 +384,9 @@ impl Shell {
             checklist: Checklist::default(),
             draft: None,
             marks: (None, vec![]),
+            access,
+            keeps_unknown: false,
+            trimmed: false,
         };
         // An untouched blank tab is only a placeholder.
         let placeholder = self.tabs.get(self.active).is_some_and(|t| {
@@ -454,6 +485,7 @@ impl Shell {
         tab.editor.doc.mark_saved();
         tab.comments.unsaved = false;
         tab.checklist.unsaved = false;
+        tab.trimmed = false;
         tab.file = file;
         if moves {
             let folder = tab.file.folder().map(Path::to_owned);
@@ -641,21 +673,7 @@ impl Shell {
                 self.settings.save();
                 self.arrange();
             }
-            Command::Internet => {
-                self.settings.online = !self.settings.online;
-                self.settings.save();
-                crate::web::retry();
-                let online = self.settings.online;
-                for tab in &mut self.tabs {
-                    let folder = tab.file.folder().map(Path::to_owned);
-                    for editor in tab.editors() {
-                        editor.images.set_online(online);
-                        // Which also forgets the sizes and pixels held.
-                        editor.images.set_folder(folder.as_deref());
-                        editor.forget_layouts();
-                    }
-                }
-            }
+            Command::Online(rule) => self.set_online(rule),
             Command::Outline => {
                 self.settings.outline = !self.settings.outline;
                 self.settings.save();
@@ -843,10 +861,15 @@ impl Shell {
                 }
                 items
             }
+            ONLINE => {
+                let mut items = vec![Item::Heading("Online pictures, from now on")];
+                items.extend(self.online_items());
+                items
+            }
             dropdown if dropdown >= MENUS.len() => self.dropdown(dropdown - MENUS.len()),
             _ => {
                 let view = self.tabs[self.active].view();
-                vec![
+                let mut items = vec![
                     toggle("Source View", "Ctrl+/", Command::Source, view == View::Source),
                     toggle("Split View", "Ctrl+\\", Command::Split, view == View::Split),
                     Item::Line,
@@ -867,13 +890,28 @@ impl Shell {
                     ),
                     toggle("Allow Agents", "", Command::Agents, self.settings.agents),
                     entry("Connect an Agent…", "", Command::ConnectAgents),
-                    toggle("Internet Access", "", Command::Internet, self.settings.online),
+                    Item::Line,
+                    Item::Heading("Online Pictures"),
+                ];
+                items.extend(self.online_items());
+                items.extend([
                     Item::Line,
                     entry("Next Tab", "Ctrl+Tab", Command::NextTab),
                     entry("Previous Tab", "Ctrl+Shift+Tab", Command::PreviousTab),
-                ]
+                ]);
+                items
             }
         }
+    }
+
+    fn online_items(&self) -> impl Iterator<Item = Item> + use<> {
+        let now = self.settings.online;
+        Online::ALL.into_iter().map(move |(rule, name)| Item::Entry {
+            label: name.to_owned(),
+            keys: "",
+            command: Command::Online(rule),
+            checked: rule == now,
+        })
     }
 
     /// What the open menu offers, by item; `None` for lines and headings.
@@ -1054,8 +1092,9 @@ impl Shell {
         let alt = modifiers.alt_key();
         // Typing moves things from under the mouse.
         (self.picture, self.link_tip) = (None, None);
-        if self.connecting() {
-            if *key == Key::Named(NamedKey::Escape) {
+        if self.boxed() {
+            // The question about files wants an answer.
+            if *key == Key::Named(NamedKey::Escape) && !self.asks_about_files() {
                 self.close_connect();
                 return Outcome::Done;
             }
@@ -1300,8 +1339,10 @@ impl Shell {
         }
         let tab = &self.tabs[self.active];
         let (_, image) = tab.editor.selected_picture()?;
-        let path = assets::resolve(&image.src, tab.file.folder())
-            .unwrap_or_else(|| PathBuf::from(&image.src));
+        // One that cannot be had is named, but not looked for.
+        let path = tab.editor.images.resolve(&image.src).unwrap_or_else(|| {
+            Path::new(&image.src).file_name().map(PathBuf::from).unwrap_or_default()
+        });
         let written = tab.editor.text()[tab.editor.selection()].trim().to_owned();
         Some((path, written))
     }
@@ -1414,6 +1455,10 @@ impl Shell {
             Target::SaveSkill(_) => return self.run(Command::SaveSkill),
             Target::AgentInfo(_) => {}
             Target::CloseConnect => self.close_connect(),
+            Target::Online(choice, i) => self.choose_online(choice, i),
+            Target::RemoveFiles => self.remove_unknown(),
+            Target::KeepFiles => self.tab().keeps_unknown = true,
+            Target::CloseFiles => return Outcome::Ask(Command::CloseTab(self.active)),
             Target::Tool(command) => return self.run(command),
             Target::View(view) => self.set_view(view),
             Target::Heading(i) => {
@@ -1574,7 +1619,11 @@ impl Shell {
     }
 
     pub fn scroll(&mut self, amount: f32) {
-        if self.menu.is_some() || self.connecting() {
+        if self.asks_about_files() {
+            self.files_scroll += amount; // Limited when drawn.
+            return;
+        }
+        if self.menu.is_some() || self.boxed() {
             return;
         }
         // What was under the mouse has moved away.
@@ -1618,7 +1667,7 @@ impl Shell {
     /// The wheel turned sideways, or with Shift. Scrolls a wide table under
     /// the mouse; false if there is none there.
     pub fn pan(&mut self, amount: f32) -> bool {
-        if self.menu.is_some() || self.connecting() {
+        if self.menu.is_some() || self.boxed() {
             return false;
         }
         let (x, y) = self.mouse;
@@ -1652,7 +1701,7 @@ impl Shell {
 
     /// Where to draw the blinking cursor, if anywhere.
     pub fn caret(&mut self) -> Option<Rect> {
-        if self.menu.is_some() || self.connecting() {
+        if self.menu.is_some() || self.boxed() {
             return None;
         }
         if self.focus != Focus::Page {
@@ -1693,6 +1742,7 @@ impl Shell {
         }
         self.follow_comments();
         self.draw_pages(painter);
+        self.draw_asking(painter);
         self.draw_selected_picture(painter);
         self.draw_picture_controls(painter);
         self.draw_outline(painter, self.document_area());
@@ -1704,6 +1754,7 @@ impl Shell {
         self.draw_popup(painter);
         self.draw_connect(painter);
         self.draw_menus(painter);
+        self.draw_unknown(painter);
         self.draw_tip(painter);
         self.draw_link_tip(painter);
         painter.finish();
@@ -1756,7 +1807,7 @@ impl Shell {
         let Some((which, chosen)) = open else { return };
         let button = self.hot.iter().rfind(|(_, t)| *t == Target::Menu(which)).map(|(r, _)| *r);
         let pointer = Rect { x: self.context.0, y: self.context.1, w: 0.0, h: 0.0 };
-        let button = button.or((which == CONTEXT).then_some(pointer));
+        let button = button.or((which >= ONLINE).then_some(pointer));
         let Some(button) = button else {
             // The toolbar changed, and the button is gone.
             self.menu = None;
@@ -1772,7 +1823,7 @@ impl Shell {
         let lines = items.iter().filter(|i| matches!(i, Item::Line)).count();
         // The right-click menu moves up when it would not fit below.
         let tall = (items.len() - lines) as f32 * self.px(27.0) + lines as f32 * line + 2.0 * edge;
-        let top = if which == CONTEXT {
+        let top = if which >= ONLINE {
             top.min(self.height - tall - edge).max(0.0)
         } else {
             top
